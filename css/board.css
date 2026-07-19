@@ -201,6 +201,10 @@
 [data-theme="dark"] .reaction-trigger-btn { color: var(--card-text, var(--text)); }
 [data-theme="dark"] .reaction-trigger-btn:hover { color: var(--accent); }
 
+/* clean, read-only look while html2canvas captures the board for PDF export */
+.board-inner.pdf-exporting .add-wrap,
+.board-inner.pdf-exporting .add-col-btn { display: none !important; }
+
 .board-loading { position: relative; opacity: 0.5; pointer-events: none; }
 .board-loading::after {
   content: '';

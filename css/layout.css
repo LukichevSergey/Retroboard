@@ -105,6 +105,27 @@
 .bug-btn:hover { border-color: var(--border2); background: var(--surface); }
 .bug-btn svg { width: 16px; height: 16px; }
 
+.export-btn {
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  background: var(--surface2);
+  padding: 0;
+  cursor: pointer;
+  transition: all .2s;
+  color: var(--text);
+}
+.export-btn:hover { border-color: var(--border2); background: var(--surface); }
+.export-btn:disabled { opacity: .55; cursor: default; }
+.export-btn svg { width: 16px; height: 16px; }
+.export-btn .icon-spinner { display: none; animation: spin .8s linear infinite; }
+.export-btn.loading .icon-download { display: none; }
+.export-btn.loading .icon-spinner { display: block; }
+
 .theme-toggle {
   width: 34px;
   height: 34px;
