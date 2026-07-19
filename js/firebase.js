@@ -262,6 +262,18 @@ async function fbDelComment(boardId, cardId, commentId) {
 
 /**
  * Атомарно обновляет реакции карточки в Firestore.
+ * Не хранит отдельное поле count (оно считается на клиенте как users.length —
+ * так оно не может разъехаться со списком users). Пустые записи
+ * reactions.<emoji> (когда users опустел) на сервере не удаляются —
+ * это лишь безвредный мусор в документе, который уже чистится на клиенте
+ * в cleanEmptyReactions при получении снапшота.
+ *
+ * Намеренно НЕ используется db.runTransaction: транзакции требуют живого
+ * соединения с сервером и не работают через офлайн-очередь Firestore —
+ * простановка реакции при кратковременном обрыве сети (что реально
+ * случается за час-полтора ретро) стала бы падать с ошибкой вместо того,
+ * чтобы тихо синхронизироваться при восстановлении связи. arrayUnion/
+ * arrayRemove — обычные точечные апдейты, они это умеют.
  * @param {string} boardId — ID доски
  * @param {number|string} cardId — ID карточки
  * @param {string} emoji — эмодзи реакции
@@ -271,12 +283,9 @@ async function fbDelComment(boardId, cardId, commentId) {
 async function fbUpdateReaction(boardId, cardId, emoji, add, userId) {
   await fbWithSyncBadge(async () => {
     const update = {};
-    update[`reactions.${emoji}.count`] = firebase.firestore.FieldValue.increment(add ? 1 : -1);
-    if (add) {
-      update[`reactions.${emoji}.users`] = firebase.firestore.FieldValue.arrayUnion(userId);
-    } else {
-      update[`reactions.${emoji}.users`] = firebase.firestore.FieldValue.arrayRemove(userId);
-    }
+    update[`reactions.${emoji}.users`] = add
+      ? firebase.firestore.FieldValue.arrayUnion(userId)
+      : firebase.firestore.FieldValue.arrayRemove(userId);
     await cardDoc(boardId, cardId).update(update);
   });
 }

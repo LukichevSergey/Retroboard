@@ -18,12 +18,19 @@ function toggleComments(cardId) {
 }
 
 /**
- * Сохраняет кэш комментариев текущей доски.
+ * Сохраняет в кэш комментарии одной карточки (не всей доски).
+ * Раньше клонировался весь state.comments на каждое событие —
+ * при активной работе многих людей это O(всех комментариев доски)
+ * на каждый чих. Кэшируем точечно, по cardId.
+ * @param {number} cardId — ID карточки, чьи комментарии нужно закэшировать
  */
-function saveCommentsCache() {
-  if (state.activeBoardId) {
-    state.boardCommentsCache[state.activeBoardId] = JSON.parse(JSON.stringify(state.comments));
+function saveCommentsCache(cardId) {
+  if (!state.activeBoardId) return;
+  if (!state.boardCommentsCache[state.activeBoardId]) {
+    state.boardCommentsCache[state.activeBoardId] = {};
   }
+  const comments = state.comments[cardId] || [];
+  state.boardCommentsCache[state.activeBoardId][cardId] = comments.map(c => ({ ...c }));
 }
 
 /**
@@ -55,7 +62,7 @@ async function loadComments(cardId) {
     }
 
     state._loadingComments.delete(cardId);
-    saveCommentsCache();
+    saveCommentsCache(cardId);
   }
 
   state.commentsUnsubs[cardId] = subscribeComments(
@@ -97,7 +104,7 @@ function saveComment(cardId) {
   fbSaveComment(board.id, cardId, comment);
   fbUpdateCommentCount(board.id, cardId, 1);
   lsSave();
-  saveCommentsCache();
+  saveCommentsCache(cardId);
   renderBoard();
 }
 
@@ -126,7 +133,7 @@ function saveCommentEdit(cardId, commentId) {
   state._editingComment = null;
   fbUpdateComment(board.id, cardId, commentId, { text, modifiedAt: comment.modifiedAt });
   lsSave();
-  saveCommentsCache();
+  saveCommentsCache(cardId);
   renderBoard();
   showToast('Комментарий обновлён');
 }
@@ -164,7 +171,7 @@ async function delComment(cardId, commentId) {
   }
 
   lsSave();
-  saveCommentsCache();
+  saveCommentsCache(cardId);
   renderBoard();
 }
 
