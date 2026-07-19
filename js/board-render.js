@@ -103,6 +103,17 @@ function renderBoard({ preserveInputState = true } = {}) {
   const inner = document.getElementById('boardInner');
   if (!inner) return;
 
+  // Группируем карточки по колонкам один раз за рендер вместо того,
+  // чтобы на каждую колонку заново фильтровать/сортировать все карточки доски
+  // (O(cards) вместо O(cards * cols) — важно при частых ре-рендерах
+  // из-за реакций/комментариев от многих участников одновременно).
+  const cardsByCol = {};
+  Object.values(state.cards).forEach(card => {
+    if (!cardsByCol[card.columnId]) cardsByCol[card.columnId] = [];
+    cardsByCol[card.columnId].push(card);
+  });
+  Object.values(cardsByCol).forEach(list => list.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)));
+
   let addColumnButton = inner.querySelector('.add-col-btn');
   if (!addColumnButton) {
     addColumnButton = document.createElement('button');
@@ -121,7 +132,7 @@ function renderBoard({ preserveInputState = true } = {}) {
   const existingMap = new Map(existingCols.map(el => [el.dataset.col, el]));
 
   b.cols.forEach((col, index) => {
-    const cards = getCardsForColumn(col.id);
+    const cards = cardsByCol[col.id] || [];
     let colEl = existingMap.get(col.id);
     if (!colEl) {
       colEl = createColumnElement(col, cards);

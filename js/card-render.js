@@ -11,10 +11,11 @@ function renderReactions(card) {
   const pills = keys.map(emoji => {
     const r = reactions[emoji];
     const reacted = userSet.has(emoji) ? ' reacted' : '';
-    const title = r.users ? r.users.join(', ') : '';
+    const users = r.users || [];
+    const title = users.join(', ');
     return `<button class="reaction-pill${reacted}" onclick="toggleReaction('${card.id}','${emoji}')" title="${esc(title)}">
       <span class="reaction-emoji">${emoji}</span>
-      <span class="reaction-count">${r.count || 0}</span>
+      <span class="reaction-count">${users.length}</span>
     </button>`;
   }).join('');
   return `<div class="reaction-bar">${pills}</div>`;
@@ -299,7 +300,7 @@ function reconcileColumnCards(cardsContainer, cards) {
 
   cards.forEach((card, index) => {
     const cardId = String(card.id);
-    let cardEl = cardsContainer.querySelector('#card-' + cardId) || localCardMap.get(cardId) || document.getElementById('card-' + cardId);
+    let cardEl = localCardMap.get(cardId) || document.getElementById('card-' + cardId);
     if (cardEl && cardEl.parentElement !== cardsContainer) {
       cardsContainer.appendChild(cardEl);
     }

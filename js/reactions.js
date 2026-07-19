@@ -10,7 +10,7 @@ function toggleReaction(cardId, emoji) {
   if (!card) return;
 
   if (!card.reactions) card.reactions = {};
-  if (!card.reactions[emoji]) card.reactions[emoji] = { count: 0, users: [] };
+  if (!card.reactions[emoji]) card.reactions[emoji] = { users: [] };
 
   if (!state.userReactions[cardId]) state.userReactions[cardId] = new Set();
   const userSet = state.userReactions[cardId];
@@ -18,15 +18,16 @@ function toggleReaction(cardId, emoji) {
   const clientId = getClientId();
   const reaction = card.reactions[emoji];
 
+  // Счётчик отдельно не храним — он выводится из reaction.users.length
+  // (renderReactions), чтобы количество не могло разъехаться с фактическим
+  // списком проголосовавших.
   if (userSet.has(emoji)) {
     reaction.users = reaction.users.filter(u => u !== clientId);
-    reaction.count = reaction.users.length;
     userSet.delete(emoji);
     if (reaction.users.length === 0) delete card.reactions[emoji];
     fbUpdateReaction(board.id, cardId, emoji, false, clientId);
   } else {
     reaction.users.push(clientId);
-    reaction.count = reaction.users.length;
     userSet.add(emoji);
     fbUpdateReaction(board.id, cardId, emoji, true, clientId);
   }

@@ -261,7 +261,12 @@ async function fbDelComment(boardId, cardId, commentId) {
 }
 
 /**
- * Атомарно обновляет реакции карточки в Firestore.
+ * Атомарно обновляет реакции карточки в Firestore через транзакцию.
+ * Не хранит отдельное поле count (оно считается на клиенте как users.length —
+ * так оно не может разъехаться со списком users). Если после удаления
+ * пользователя список users для эмодзи становится пустым — весь ключ
+ * reactions.<emoji> удаляется, чтобы пустые записи не копились в документе
+ * карточки навсегда.
  * @param {string} boardId — ID доски
  * @param {number|string} cardId — ID карточки
  * @param {string} emoji — эмодзи реакции
@@ -270,14 +275,26 @@ async function fbDelComment(boardId, cardId, commentId) {
  */
 async function fbUpdateReaction(boardId, cardId, emoji, add, userId) {
   await fbWithSyncBadge(async () => {
-    const update = {};
-    update[`reactions.${emoji}.count`] = firebase.firestore.FieldValue.increment(add ? 1 : -1);
-    if (add) {
-      update[`reactions.${emoji}.users`] = firebase.firestore.FieldValue.arrayUnion(userId);
-    } else {
-      update[`reactions.${emoji}.users`] = firebase.firestore.FieldValue.arrayRemove(userId);
-    }
-    await cardDoc(boardId, cardId).update(update);
+    const ref = cardDoc(boardId, cardId);
+    await db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+      const data = snap.data() || {};
+      const reactions = data.reactions || {};
+      const current = reactions[emoji];
+      let users = Array.isArray(current?.users) ? current.users.slice() : [];
+
+      if (add) {
+        if (!users.includes(userId)) users.push(userId);
+      } else {
+        users = users.filter(u => u !== userId);
+      }
+
+      if (users.length === 0) {
+        tx.update(ref, { [`reactions.${emoji}`]: firebase.firestore.FieldValue.delete() });
+      } else {
+        tx.update(ref, { [`reactions.${emoji}`]: { users } });
+      }
+    });
   });
 }
 

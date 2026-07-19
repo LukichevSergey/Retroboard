@@ -122,9 +122,7 @@ function makeCommentsHandler(cardId) {
     const comments = [];
     snapshot.forEach(doc => comments.push(doc.data()));
     state.comments[cardId] = comments;
-    if (state.activeBoardId) {
-      state.boardCommentsCache[state.activeBoardId] = JSON.parse(JSON.stringify(state.comments));
-    }
+    saveCommentsCache(cardId);
     scheduleRenderBoard();
   };
 }
