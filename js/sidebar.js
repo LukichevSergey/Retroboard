@@ -25,7 +25,7 @@ function renderSidebar() {
       </div>
     </div>`).join('');
 
-  const loadAllButton = (firebaseOk && !state.boardsLoadedAll && list.length >= 5) ? `
+  const loadAllButton = (serverOk && !state.boardsLoadedAll && list.length >= 5) ? `
     <div class="board-item load-all ${state.boardsLoading ? 'loading' : ''}" onclick="if (!state.boardsLoading) loadAllBoards()">
       ${state.boardsLoading ? '<span class="sidebar-spinner"></span>' : ''}
       <span class="bi-name">${state.boardsLoading ? 'Загрузка...' : 'Загрузить все доски'}</span>
@@ -53,7 +53,6 @@ function selectBoard(id) {
   document.getElementById('boardInner').style.display = '';
   document.getElementById('copyBoardBtn').style.display = '';
   renderSidebar();
-  subscribeBoardDoc(id, handleActiveBoardSnapshot, error => console.error(error));
   loadBoardCards(id);
 }
 

@@ -1,0 +1,2593 @@
+================================================================================
+RETROBOARD: УХОДИМ С FIREBASE НА СВОЙ СЕРВЕР В DOCKER
+Один этап. Итог: docker-образ, который админы запускают у себя.
+Версия 3. Дата: 2026-08-14
+================================================================================
+
+ЧТО ДЕЛАЕМ (коротко):
+  Firebase заменяем на свой сервер (Node.js + Socket.IO + SQLite),
+  всё это упаковываем в один docker-образ и отдаём админам.
+  Локально ничего не разворачиваем — только запускаем Docker для проверки.
+
+ЧЕГО ОСОЗНАННО НЕ ДЕЛАЕМ:
+  - Не разворачиваем сервер на своей машине (ни systemd, ни launchd, ни nginx).
+    Это забота админов, им уходит образ и инструкция.
+  - Не делаем PostgreSQL. SQLite для ретро-доски достаточно.
+    (Единственное последствие: приложение должно работать РОВНО в одной
+    копии — про это написано в инструкции для админов.)
+  - Не делаем логин/пароль. Внутренний инструмент, все анонимны, как сейчас.
+
+ГЛАВНОЕ ТРЕБОВАНИЕ:
+  Старый сайт на GitHub Pages с Firebase должен ПРОДОЛЖАТЬ РАБОТАТЬ
+  как запасной вариант. Мы его не трогаем.
+  Как это гарантируется — ШАГ 0, его делаем первым.
+
+ДОКУМЕНТЫ ПРОЕКТА:
+  retroBoardPlan.txt — этот файл, план работ (что и в каком порядке делать).
+  RUNBOOK.md         — инструкция по запуску: для меня и для админов.
+                       Уже готова, лежит в корне репозитория.
+                       Отдаём её админам вместе с образом.
+
+
+================================================================================
+ЧАСТЬ 0. КАК ПОЛЬЗОВАТЬСЯ ЭТИМ ПЛАНОМ
+================================================================================
+
+План написан так, чтобы его мог выполнить человек, который раньше не видел
+этот проект. Поэтому:
+
+  * Шаги идут строго по порядку. Не перепрыгивать.
+  * После каждого шага есть блок "ПРОВЕРКА". Пока проверка не прошла —
+    дальше не идти.
+  * "Создай файл X с таким содержимым" — создать и вставить ЦЕЛИКОМ,
+    ничего не додумывая и не сокращая.
+  * "НАЙДИ / ЗАМЕНИ НА" — менять только эти строки. Ничего рядом не трогать,
+    не переименовывать, не "улучшать по пути".
+  * Все команды выполняются из корня проекта (папка, где лежит index.html),
+    если не написано иначе.
+  * Если проверка не прошла и непонятно почему — смотри ЧАСТЬ 4
+    "Типичные ошибки". Если и там нет — остановись и спроси. Не угадывай.
+
+ЧТО НУЖНО УСТАНОВИТЬ НА СВОЮ МАШИНУ:
+  Только Docker Desktop. Больше ничего.
+  Node.js локально НЕ НУЖЕН — всё, что требует Node, мы запускаем
+  внутри контейнера.
+
+ГЛАВНОЕ ПРАВИЛО БЕЗОПАСНОСТИ:
+  Ничего не удаляем в Firebase и не трогаем старый сайт, пока новый
+  не проработает у людей хотя бы месяц.
+
+
+================================================================================
+ЧАСТЬ 1. СЛОВАРЬ (если какие-то слова незнакомы)
+================================================================================
+
+Firebase / Firestore — облачная база данных Google. Сейчас в ней все доски.
+Node.js — программа, которая выполняет JavaScript вне браузера. На нём сервер.
+Socket.IO — библиотека постоянной связи "браузер <-> сервер". Нужна, чтобы
+    изменения появлялись у всех сразу. Заменяет "подписки" Firestore.
+WebSocket — технология, на которой работает Socket.IO. Линия связи открыта
+    всё время, а не "запрос-ответ, положили трубку".
+SQLite — база данных, которая живёт в одном обычном файле (retro.db).
+    Отдельный сервер БД не нужен.
+Docker — способ упаковать программу вместе с окружением, чтобы она одинаково
+    запускалась на любой машине.
+Образ (image) — упакованная программа. Контейнер — запущенный экземпляр образа.
+Том (volume) — папка, которая живёт ВНЕ контейнера. Нужна, чтобы файл базы
+    не исчезал при перезапуске.
+Комната (room) в Socket.IO — группа подключений. У нас по комнате на доску:
+    изменения доски А не летят тем, кто смотрит доску Б.
+ack (подтверждение) — ответ сервера на конкретный запрос. Как ответ на письмо.
+Реестр образов (registry) — хранилище docker-образов компании
+    (Harbor, Nexus, GitLab Registry). Туда кладут образ, оттуда админы берут.
+
+
+================================================================================
+ЧАСТЬ 2. ЧТО У НАС ЕСТЬ СЕЙЧАС
+================================================================================
+
+2.1. ФРОНТЕНД
+     Обычные HTML/CSS/JS. Никакой сборки (нет webpack, нет npm build).
+     Скрипты подключены тегами <script> в index.html по порядку, функции
+     глобальные. Хостинг — GitHub Pages.
+
+       index.html          — разметка и модальные окна
+       css/*.css           — стили
+       js/constants.js     — настройки Firebase, цвета, эмодзи
+       js/state.js         — общее состояние (объект state)
+       js/ui.js            — помощники (esc, showToast, setSyncBadge)
+       js/firebase.js      — ВЕСЬ код общения с Firebase (его заменим)
+       js/storage.js       — запасное хранение в localStorage
+       js/app.js           — загрузка данных, обработка обновлений, старт
+       js/sidebar.js       — список досок слева
+       js/boards.js        — создать / копировать / удалить доску
+       js/columns.js       — колонки
+       js/cards-crud.js    — карточки
+       js/comments.js      — комментарии
+       js/reactions.js     — эмодзи-реакции
+       js/drag-drop.js     — перетаскивание карточек
+       js/timer.js         — общий таймер
+       js/bugs.js          — общий "баг-ноут"
+       js/board-render.js, js/card-render.js — отрисовка
+       js/export-pdf.js    — экспорт доски в PDF
+
+2.2. КАК СЕЙЧАС ХРАНЯТСЯ ДАННЫЕ В FIRESTORE
+
+     retroBoardsV2/{boardId}
+         id, name, createdAt (число, миллисекунды),
+         cols: [ {id, label, s}, ... ]   <- колонки массивом ВНУТРИ доски
+     retroBoardsV2/{boardId}/cards/{cardId}
+         id, text, columnId, color (или null), ownerId,
+         createdAt, modifiedAt, commentCount,
+         reactions: { "👍": { users: ["id1","id2"] } }
+     retroBoardsV2/{boardId}/cards/{cardId}/comments/{commentId}
+         id, text, ownerId, createdAt, modifiedAt
+     global/timer      { running, durationSec, startTimestamp, updatedAt }
+     global/bugReport  { text, updatedAt }
+
+2.3. ЧТО ВАЖНО НЕ СЛОМАТЬ
+
+     а) Пользователи анонимные. У каждого браузера случайный id в localStorage
+        (ключ 'rb.clientId'), функция getClientId().
+     б) "Админ" — это ?admin=true в адресе. Проверка только в браузере.
+        То есть СЕЙЧАС любой может удалить доску. На своём сервере починим.
+     в) Карточки в колонке сортируются по createdAt. При перетаскивании в
+        другую колонку createdAt ПЕРЕЗАПИСЫВАЕТСЯ, чтобы карточка встала
+        в конец. Отдельного поля "позиция" нет. МЫ ЭТО НЕ МЕНЯЕМ.
+     г) commentCount хранится в карточке. В новой базе НЕ храним, а считаем
+        на лету — так он не сможет разъехаться с реальностью.
+     д) Реакции сейчас — массив id внутри карточки. В новой базе это отдельная
+        таблица, но КЛИЕНТУ отдаём в старом виде, чтобы не менять отрисовку.
+     е) Если сервер недоступен, приложение показывает данные из localStorage.
+        Это поведение оставляем.
+
+2.4. ЧТО УМЕЕТ FIRESTORE, ЧЕГО НЕТ У НАС (напишем руками)
+     serverTimestamp()        — время по часам сервера (таймер, баг-ноут)
+     increment(+1/-1)         — атомарный счётчик (commentCount)
+     arrayUnion/arrayRemove   — добавить/убрать из массива (реакции)
+     docChanges()             — "что именно изменилось" в списке карточек
+     batch()                  — пакетное удаление
+     enablePersistence()      — офлайн-кэш
+
+
+================================================================================
+ЧАСТЬ 3. ГЛАВНЫЕ РЕШЕНИЯ (почему делаем именно так)
+================================================================================
+
+РЕШЕНИЕ 1. Сайт будет отдавать наш же Node-сервер, а не GitHub Pages.
+  Почему: GitHub Pages работает по https, а сервер у админов сначала будет
+  по http. Браузер ЗАПРЕЩАЕТ со страницы по https открывать ws:// соединения
+  ("mixed content"). Плюс отпадает возня с CORS.
+  Node отдаёт index.html, css и js сам — тем же адресом, что и данные.
+
+РЕШЕНИЕ 2. Пишем "переходник", а не переписываем приложение.
+  js/firebase.js заменяется на js/api.js с ТЕМИ ЖЕ именами функций
+  (fbSave, fbSaveCard, fbUpdateCard, fbDelCard, ...), но внутри вместо
+  Firebase — Socket.IO. Тогда boards.js, cards-crud.js, reactions.js,
+  columns.js, state.js, drag-drop.js НЕ МЕНЯЮТСЯ ВООБЩЕ. Точечно правим
+  только те места, где код лезет внутрь объектов Firestore.
+
+РЕШЕНИЕ 3. Весь SQL живёт в одном файле server/db/repo.js.
+  Ни одного SQL-запроса за его пределами — так проще искать и чинить.
+
+РЕШЕНИЕ 4. Событие "cards:changed" специально повторяет форму docChanges()
+  из Firestore ({type: 'added'|'modified'|'removed'}). Тогда обработчик
+  на клиенте почти не меняется.
+
+РЕШЕНИЕ 5. Старый сайт живёт в отдельной замороженной ветке git.
+  Мы не копируем файлы и не делаем вторую папку — просто переключаем
+  GitHub Pages на ветку-снимок. Подробно в ШАГЕ 0.
+
+ДОПУЩЕНИЯ (если что-то не так — скажи, план поменяется):
+  Д1. Старые доски из Firestore нужно перенести. Если нет — ШАГ 10 пропускаем
+      и начинаем с чистой базы.
+  Д2. Доступ к сайту будет из внутренней сети компании, не из интернета.
+  Д3. У админов есть Docker. Если у них Kubernetes — тоже нормально,
+      требования описаны в RUNBOOK.md.
+
+
+################################################################################
+#                                                                              #
+#  ШАГ 0. ЗАЩИТИТЬ СТАРЫЙ САЙТ. САМЫЙ ВАЖНЫЙ ШАГ. ДЕЛАЕТСЯ ПЕРВЫМ.             #
+#                                                                              #
+################################################################################
+
+ПРОБЛЕМА, КОТОРУЮ РЕШАЕМ:
+  Старый сайт и новая версия используют ОДНИ И ТЕ ЖЕ файлы index.html и js/*.
+  Если GitHub Pages смотрит на ветку main, то первая же наша правка
+  сломает работающий сайт.
+
+РЕШЕНИЕ:
+  Делаем ветку-снимок текущего рабочего состояния и переключаем на неё
+  GitHub Pages. После этого main можно менять как угодно — сайт этого
+  не заметит. Адрес сайта не изменится.
+
+0.1. Посмотри текущие настройки.
+     GitHub -> репозиторий -> Settings -> Pages -> раздел
+     "Build and deployment" -> "Source". Запиши, что там сейчас.
+
+     Вариант А: ветка main, папка / (root).
+       Опасный случай: любая правка в main сразу уедет на сайт.
+       Делаем 0.2 и 0.3 обязательно.
+     Вариант Б: ветка gh-pages.
+       Правки в main сайт не затронут. Но 0.2 всё равно делаем — нужна
+       именованная точка возврата.
+
+0.2. Создай замороженную ветку из текущего рабочего состояния:
+
+       git checkout main
+       git pull
+       git tag firebase-final
+       git branch firebase-legacy
+       git push -u origin firebase-legacy
+       git push origin firebase-final
+
+0.3. (Только для варианта А) Переключи GitHub Pages на новую ветку:
+     Settings -> Pages -> Source -> "Deploy from a branch"
+     -> Branch: firebase-legacy, папка / (root) -> Save.
+     Подожди 1-2 минуты, пока GitHub пересоберёт сайт.
+
+0.4. С ЭТОГО МОМЕНТА ветку firebase-legacy НЕ ТРОГАЕМ ВООБЩЕ.
+     Никаких коммитов туда, никаких слияний. Она — снимок рабочей версии.
+
+ПОЧЕМУ СТАРЫЙ САЙТ НЕ ПОСТРАДАЕТ И ДАЛЬШЕ:
+  - Новый сервер НИКОГДА ничего не пишет в Firebase.
+  - Скрипт переноса данных (ШАГ 10) только ЧИТАЕТ из Firestore.
+  - Новый сайт будет на другом адресе, значит у него своё хранилище
+    в браузере (localStorage) — настройки и id пользователей не пересекутся.
+  - Firebase-проект мы не удаляем и настройки в нём не меняем.
+
+ПРОВЕРКА (обязательно до начала работы над кодом):
+  [ ] Settings -> Pages показывает источник firebase-legacy (для варианта А)
+  [ ] Старый сайт открывается по прежнему адресу
+  [ ] На старом сайте создаётся карточка и остаётся после F5
+      (значит Firebase жив и всё работает)
+  [ ] git log --oneline -1 firebase-legacy совпадает с текущим main
+  [ ] git tag показывает firebase-final
+
+
+================================================================================
+ШАГ 1. ПОДГОТОВКА РЕПОЗИТОРИЯ
+================================================================================
+
+1) Проверь, что Docker установлен и работает:
+       docker --version
+       docker compose version
+   Если команды не найдены — установи Docker Desktop и запусти его.
+
+2) Создай рабочую ветку:
+       git checkout main
+       git checkout -b docker-backend
+
+3) Создай файл .gitignore в КОРНЕ проекта (или допиши эти строки,
+   если файл уже есть):
+
+node_modules/
+data/
+.env
+*.db
+*.db-wal
+*.db-shm
+
+4) Создай папки:
+       mkdir -p server/db server/sockets server/scripts data
+
+ПРОВЕРКА:
+  [ ] docker --version что-то печатает
+  [ ] git status показывает ветку docker-backend
+  [ ] Папки server/db, server/sockets, server/scripts, data созданы
+
+
+================================================================================
+ШАГ 2. ФАЙЛЫ СЕРВЕРА (скелет)
+================================================================================
+
+2.1. Создай файл server/package.json:
+
+{
+  "name": "retroboard-server",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node index.js",
+    "backup": "node scripts/backup.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.5.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.1",
+    "socket.io": "^4.8.1"
+  }
+}
+
+2.2. Создай файл package-lock.json (он нужен для сборки образа).
+     Node локально не требуется — сделаем это внутри контейнера:
+
+       docker run --rm -v "$PWD/server":/s -w /s node:22-bookworm-slim \
+         npm install --package-lock-only
+
+     Файл server/package-lock.json ОБЯЗАТЕЛЬНО коммитим в git.
+     Без него образ не соберётся, а при пересборке админы получат
+     непредсказуемые версии библиотек.
+
+2.3. Создай файл server/config.js:
+
+// Все настройки в одном месте. Читаются из переменных окружения,
+// если их нет — берутся значения по умолчанию.
+require('dotenv').config();
+const path = require('path');
+
+// Корень проекта — папка на уровень выше, там лежит index.html
+const ROOT = path.resolve(__dirname, '..');
+
+module.exports = {
+  port: Number(process.env.PORT) || 3000,
+  dbPath: process.env.DB_PATH || path.join(ROOT, 'data', 'retro.db'),
+  staticDir: process.env.STATIC_DIR || ROOT,
+  // Если пусто — удалять доски может кто угодно (как сейчас).
+  // На рабочем сервере задать обязательно.
+  adminToken: process.env.ADMIN_TOKEN || '',
+  maxTextLength: 5000,
+};
+
+2.4. Создай файл server/index.js:
+
+const path = require('path');
+const http = require('http');
+const express = require('express');
+const { Server } = require('socket.io');
+
+const config = require('./config');
+
+const app = express();
+
+// Проверка "жив ли сервер". Её используют Docker и мониторинг.
+app.get('/healthz', (req, res) => {
+  res.json({ ok: true, uptime: Math.round(process.uptime()) });
+});
+
+// Отдаём сайт. ВАЖНО: только index.html, css/ и js/ — по отдельности.
+// Нельзя раздавать весь корень проекта целиком: тогда наружу утекут
+// папка server/ (исходники), data/retro.db (вся база!) и файл .env с токеном.
+app.get(['/', '/index.html'], (req, res) => {
+  res.sendFile(path.join(config.staticDir, 'index.html'));
+});
+app.use('/css', express.static(path.join(config.staticDir, 'css')));
+app.use('/js', express.static(path.join(config.staticDir, 'js')));
+
+const server = http.createServer(app);
+const io = new Server(server, {
+  maxHttpBufferSize: 1e6, // 1 МБ, больше нам не нужно — защита от мусора
+});
+
+server.listen(config.port, () => {
+  console.log('RetroBoard слушает порт ' + config.port);
+});
+
+// Аккуратное завершение по команде системы или Ctrl+C
+function shutdown() {
+  console.log('Останавливаюсь...');
+  io.close();
+  server.close(() => process.exit(0));
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+ПРОВЕРКА:
+  [ ] Файлы server/package.json, server/package-lock.json,
+      server/config.js, server/index.js существуют
+  (запустить пока нельзя — Docker собираем на следующем шаге)
+
+
+================================================================================
+ШАГ 3. DOCKER: СОБИРАЕМ И ЗАПУСКАЕМ
+================================================================================
+
+Итог шага: в контейнере крутится сайт, и он работает ТАК ЖЕ, как раньше
+(пока ещё через Firebase). Это контрольная точка: значит контейнер собран
+правильно и отдаёт статику.
+
+3.1. Создай файл Dockerfile в КОРНЕ проекта (не в server/):
+
+# ============================================================
+#  Стадия 1: ставим зависимости.
+#  better-sqlite3 — нативный модуль, для сборки нужны компиляторы.
+#  Держим их только здесь, в финальный образ они не попадут.
+# ============================================================
+FROM node:22-bookworm-slim AS deps
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 make g++ ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app/server
+COPY server/package.json server/package-lock.json ./
+# npm ci ставит строго то, что записано в package-lock.json.
+# --omit=dev: библиотеки для разработки в образ не попадут.
+RUN npm ci --omit=dev
+
+# ============================================================
+#  Стадия 2: финальный образ. Только Node и наш код.
+# ============================================================
+FROM node:22-bookworm-slim
+
+ENV NODE_ENV=production \
+    PORT=3000 \
+    DB_PATH=/data/retro.db
+
+WORKDIR /app
+
+COPY --from=deps /app/server/node_modules ./server/node_modules
+COPY server ./server
+COPY index.html ./index.html
+COPY css ./css
+COPY js ./js
+
+# Папка для базы. Снаружи в неё подключается том.
+RUN mkdir -p /data && chown -R node:node /data /app
+
+# Не работаем от root.
+USER node
+
+EXPOSE 3000
+VOLUME ["/data"]
+
+# Docker сам будет проверять, живо ли приложение.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+CMD ["node", "server/index.js"]
+
+3.2. Создай файл .dockerignore в КОРНЕ проекта:
+
+node_modules
+server/node_modules
+data
+.git
+.gitignore
+*.md
+retroBoardPlan.txt
+.env
+server/.env
+docker-compose.override.yml
+.claude
+.mimocode
+
+3.3. Создай файл docker-compose.yml в КОРНЕ проекта:
+
+services:
+  retroboard:
+    build: .
+    image: retroboard:latest
+    container_name: retroboard
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      DB_PATH: "/data/retro.db"
+      # Пароль на удаление досок. Задаётся в файле .env рядом.
+      ADMIN_TOKEN: "${ADMIN_TOKEN:?нужно задать ADMIN_TOKEN в файле .env}"
+    volumes:
+      - retro-data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  retro-data:
+
+3.4. Создай файл .env в КОРНЕ проекта (в git он не пойдёт, он в .gitignore).
+     Придумай длинную случайную строку:
+
+       docker run --rm node:22-bookworm-slim \
+         node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"
+
+     Вставь результат в файл:
+
+ADMIN_TOKEN=сюда-вставить-полученную-строку
+
+3.5. Запусти:
+       docker compose up -d --build
+
+     Полезные команды:
+       docker compose logs -f        — смотреть логи
+       docker compose restart        — перезапустить
+       docker compose down           — остановить (данные останутся)
+       docker compose down -v        — остановить И УДАЛИТЬ БАЗУ (осторожно!)
+
+ПРОВЕРКА:
+  [ ] docker compose up -d --build отработал без ошибок
+  [ ] docker ps показывает контейнер retroboard, через минуту — (healthy)
+  [ ] http://localhost:3000 открывается, доски видны
+      (данные пока из Firebase — так и должно быть)
+  [ ] http://localhost:3000/healthz отдаёт {"ok":true,...}
+  [ ] НАРУЖУ НЕ УТЕКАЕТ ЛИШНЕЕ — все три команды должны вернуть 404:
+        curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/server/config.js
+        curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/data/retro.db
+        curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/.env
+      Если вернулось 200 — раздаётся весь корень проекта, это утечка
+      исходников, базы и админ-токена. Перечитай пункт 2.4.
+  [ ] СТАРЫЙ САЙТ на GitHub Pages по-прежнему работает
+
+ПРО ДАЛЬНЕЙШУЮ РАБОТУ:
+  После каждой правки в файлах нужно пересобрать образ:
+       docker compose up -d --build
+  Занимает секунд 20-40. Как ускорить — см. ЧАСТЬ 4, пункт
+  "Ускорить проверку правок".
+
+
+================================================================================
+ШАГ 4. БАЗА ДАННЫХ: СХЕМА И ПОДКЛЮЧЕНИЕ
+================================================================================
+
+4.1. Создай файл server/db/schema.sql:
+
+-- Схема базы. Выполняется при каждом старте сервера.
+-- Все CREATE с IF NOT EXISTS, поэтому повторный запуск безопасен.
+
+CREATE TABLE IF NOT EXISTS boards (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  created_at  INTEGER NOT NULL          -- миллисекунды, как Date.now()
+);
+
+-- Колонки в Firestore лежали массивом внутри доски. В базе держим таблицей:
+-- иначе переименование одной колонки перезаписывало бы всю доску целиком.
+-- Клиенту при этом всё равно отдаём привычный массив board.cols.
+CREATE TABLE IF NOT EXISTS columns (
+  id        TEXT PRIMARY KEY,
+  board_id  TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  label     TEXT NOT NULL,
+  scheme    INTEGER NOT NULL DEFAULT 0, -- это поле "s" в старом формате
+  position  INTEGER NOT NULL            -- порядок колонок слева направо
+);
+CREATE INDEX IF NOT EXISTS idx_columns_board ON columns(board_id, position);
+
+CREATE TABLE IF NOT EXISTS cards (
+  id          TEXT PRIMARY KEY,
+  board_id    TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  column_id   TEXT NOT NULL REFERENCES columns(id) ON DELETE CASCADE,
+  text        TEXT NOT NULL,
+  color       TEXT,                     -- NULL = цвет по умолчанию
+  owner_id    TEXT,
+  created_at  INTEGER NOT NULL,         -- он же порядок сортировки
+  modified_at INTEGER NOT NULL
+);
+-- board_id дублирует связь через column_id намеренно: почти все запросы —
+-- "дай все карточки доски", без этого поля был бы лишний JOIN.
+CREATE INDEX IF NOT EXISTS idx_cards_board  ON cards(board_id);
+CREATE INDEX IF NOT EXISTS idx_cards_column ON cards(column_id, created_at);
+
+CREATE TABLE IF NOT EXISTS comments (
+  id          TEXT PRIMARY KEY,
+  card_id     TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  text        TEXT NOT NULL,
+  owner_id    TEXT,
+  created_at  INTEGER NOT NULL,
+  modified_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_comments_card ON comments(card_id, created_at);
+
+-- Одна строка = один человек поставил одну реакцию на одну карточку.
+-- Первичный ключ сам не даст поставить одну реакцию дважды.
+CREATE TABLE IF NOT EXISTS reactions (
+  card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  emoji   TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  PRIMARY KEY (card_id, emoji, user_id)
+);
+
+-- Замена коллекции global: таймер и баг-ноут. Значение — строка JSON.
+CREATE TABLE IF NOT EXISTS globals (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+4.2. Создай файл server/db/connection.js:
+
+const fs = require('fs');
+const path = require('path');
+const Database = require('better-sqlite3');
+const config = require('../config');
+
+// Папка для файла базы может не существовать — создаём.
+fs.mkdirSync(path.dirname(config.dbPath), { recursive: true });
+
+const db = new Database(config.dbPath);
+
+// WAL — режим, при котором чтение не блокируется записью. Обязателен.
+db.pragma('journal_mode = WAL');
+// Включаем каскадное удаление (в SQLite по умолчанию ВЫКЛЮЧЕНО).
+db.pragma('foreign_keys = ON');
+// Если база занята другим запросом — ждём до 5 секунд, а не падаем сразу.
+db.pragma('busy_timeout = 5000');
+// Компромисс скорость/надёжность, для WAL это безопасно.
+db.pragma('synchronous = NORMAL');
+
+// Создаём таблицы, если их ещё нет.
+db.exec(fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8'));
+
+console.log('База данных: ' + config.dbPath);
+
+module.exports = { db };
+
+4.3. Подключи базу. В файле server/index.js
+     НАЙДИ строку:
+         const config = require('./config');
+     ЗАМЕНИ НА:
+         const config = require('./config');
+         require('./db/connection');
+
+4.4. Пересобери и запусти:
+       docker compose up -d --build
+
+ПРОВЕРКА:
+  [ ] docker compose logs | grep "База данных" — видно "/data/retro.db"
+  [ ] Таблицы созданы (команда выполняется внутри контейнера):
+        docker compose exec retroboard node -e "const{db}=require('/app/server/db/connection');console.log(db.prepare(\"SELECT name FROM sqlite_master WHERE type='table'\").all())"
+      Ожидаем 6 таблиц: boards, columns, cards, comments, reactions, globals
+  [ ] docker compose restart — второй запуск не падает
+  [ ] Файл базы лежит в томе: docker compose exec retroboard ls -la /data
+
+
+================================================================================
+ШАГ 5. РАБОТА С БАЗОЙ (файл repo.js)
+================================================================================
+
+Это единственный файл, который знает SQL. Все остальные вызывают его функции.
+
+Создай файл server/db/repo.js:
+
+const { db } = require('./connection');
+
+// ============================================================
+//  ПРЕОБРАЗОВАНИЕ строк базы -> объекты, которые ждёт фронтенд.
+//  Форматы специально совпадают со старыми объектами Firestore.
+// ============================================================
+
+function rowToBoard(boardRow, columnRows) {
+  return {
+    id: boardRow.id,
+    name: boardRow.name,
+    createdAt: boardRow.created_at,
+    cols: columnRows.map(c => ({ id: c.id, label: c.label, s: c.scheme })),
+  };
+}
+
+function rowToCard(row, reactions, commentCount) {
+  return {
+    id: row.id,
+    text: row.text,
+    columnId: row.column_id,
+    color: row.color,
+    ownerId: row.owner_id,
+    createdAt: row.created_at,
+    modifiedAt: row.modified_at,
+    commentCount: commentCount,
+    reactions: reactions,
+  };
+}
+
+function rowToComment(row) {
+  return {
+    id: row.id,
+    text: row.text,
+    ownerId: row.owner_id,
+    createdAt: row.created_at,
+    modifiedAt: row.modified_at,
+  };
+}
+
+// ============================================================
+//  ЗАРАНЕЕ ПОДГОТОВЛЕННЫЕ ЗАПРОСЫ (так быстрее и безопаснее)
+// ============================================================
+
+const S = {
+  boardsAll:    db.prepare('SELECT * FROM boards ORDER BY created_at DESC'),
+  boardsLimit:  db.prepare('SELECT * FROM boards ORDER BY created_at DESC LIMIT ?'),
+  boardById:    db.prepare('SELECT * FROM boards WHERE id = ?'),
+  colsOfBoard:  db.prepare('SELECT * FROM columns WHERE board_id = ? ORDER BY position'),
+  colById:      db.prepare('SELECT * FROM columns WHERE id = ?'),
+
+  insBoard:     db.prepare('INSERT INTO boards (id, name, created_at) VALUES (?, ?, ?)'),
+  updBoardName: db.prepare('UPDATE boards SET name = ? WHERE id = ?'),
+  delBoard:     db.prepare('DELETE FROM boards WHERE id = ?'),
+
+  upsertCol:    db.prepare(`
+    INSERT INTO columns (id, board_id, label, scheme, position)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      label = excluded.label, scheme = excluded.scheme, position = excluded.position
+  `),
+  delAllColsOfBoard: db.prepare('DELETE FROM columns WHERE board_id = ?'),
+
+  cardsOfBoard: db.prepare('SELECT * FROM cards WHERE board_id = ? ORDER BY created_at'),
+  cardById:     db.prepare('SELECT * FROM cards WHERE id = ?'),
+  insCard:      db.prepare(`
+    INSERT INTO cards (id, board_id, column_id, text, color, owner_id, created_at, modified_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `),
+  delCard:      db.prepare('DELETE FROM cards WHERE id = ?'),
+
+  reactionsOfBoard: db.prepare(`
+    SELECT r.card_id, r.emoji, r.user_id
+    FROM reactions r JOIN cards c ON c.id = r.card_id
+    WHERE c.board_id = ?
+  `),
+  reactionsOfCard: db.prepare('SELECT emoji, user_id FROM reactions WHERE card_id = ?'),
+  addReaction: db.prepare(`
+    INSERT INTO reactions (card_id, emoji, user_id) VALUES (?, ?, ?)
+    ON CONFLICT DO NOTHING
+  `),
+  removeReaction: db.prepare('DELETE FROM reactions WHERE card_id = ? AND emoji = ? AND user_id = ?'),
+
+  commentCountsOfBoard: db.prepare(`
+    SELECT cm.card_id AS card_id, COUNT(*) AS n
+    FROM comments cm JOIN cards c ON c.id = cm.card_id
+    WHERE c.board_id = ? GROUP BY cm.card_id
+  `),
+  commentCountOfCard: db.prepare('SELECT COUNT(*) AS n FROM comments WHERE card_id = ?'),
+  commentsOfCard: db.prepare('SELECT * FROM comments WHERE card_id = ? ORDER BY created_at'),
+  commentById:    db.prepare('SELECT * FROM comments WHERE id = ?'),
+  insComment:     db.prepare(`
+    INSERT INTO comments (id, card_id, text, owner_id, created_at, modified_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `),
+  delComment:     db.prepare('DELETE FROM comments WHERE id = ?'),
+
+  getGlobal: db.prepare('SELECT value FROM globals WHERE key = ?'),
+  setGlobal: db.prepare(`
+    INSERT INTO globals (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `),
+};
+
+// ============================================================
+//  ДОСКИ
+// ============================================================
+
+async function listBoards(all) {
+  const rows = all ? S.boardsAll.all() : S.boardsLimit.all(5);
+  return rows.map(row => rowToBoard(row, S.colsOfBoard.all(row.id)));
+}
+
+async function getBoard(boardId) {
+  const row = S.boardById.get(boardId);
+  if (!row) return null;
+  return rowToBoard(row, S.colsOfBoard.all(boardId));
+}
+
+// db.transaction — либо выполнится всё, либо ничего.
+const txCreateBoard = db.transaction(board => {
+  S.insBoard.run(board.id, board.name, board.createdAt);
+  board.cols.forEach((col, index) => {
+    S.upsertCol.run(col.id, board.id, col.label, Number(col.s) || 0, index);
+  });
+});
+
+async function createBoard(board) {
+  txCreateBoard(board);
+  return getBoard(board.id);
+}
+
+const txUpdateBoard = db.transaction((boardId, fields) => {
+  if (typeof fields.name === 'string') {
+    S.updBoardName.run(fields.name, boardId);
+  }
+  if (Array.isArray(fields.cols)) {
+    // Клиент всегда присылает ПОЛНЫЙ массив колонок.
+    // Значит: обновляем присланные, удаляем те, которых в массиве нет.
+    fields.cols.forEach((col, index) => {
+      S.upsertCol.run(col.id, boardId, col.label, Number(col.s) || 0, index);
+    });
+    if (fields.cols.length === 0) {
+      S.delAllColsOfBoard.run(boardId);
+    } else {
+      // Список id переменной длины, поэтому запрос собирается на месте.
+      // Подставляются только "?", значения идут параметрами — инъекция невозможна.
+      const marks = fields.cols.map(() => '?').join(',');
+      db.prepare('DELETE FROM columns WHERE board_id = ? AND id NOT IN (' + marks + ')')
+        .run(boardId, ...fields.cols.map(c => c.id));
+    }
+  }
+});
+
+async function updateBoard(boardId, fields) {
+  txUpdateBoard(boardId, fields);
+  return getBoard(boardId);
+}
+
+async function deleteBoard(boardId) {
+  // Колонки, карточки, комментарии и реакции удалятся сами (ON DELETE CASCADE).
+  S.delBoard.run(boardId);
+}
+
+// ============================================================
+//  КАРТОЧКИ
+// ============================================================
+
+// Собираем реакции в старый формат: { "👍": { users: [...] } }
+function groupReactions(rows) {
+  const result = {};
+  rows.forEach(r => {
+    if (!result[r.emoji]) result[r.emoji] = { users: [] };
+    result[r.emoji].users.push(r.user_id);
+  });
+  return result;
+}
+
+async function listCards(boardId) {
+  const cardRows = S.cardsOfBoard.all(boardId);
+
+  // Три запроса на всю доску вместо трёх запросов на каждую карточку.
+  const reactionRows = S.reactionsOfBoard.all(boardId);
+  const countRows = S.commentCountsOfBoard.all(boardId);
+
+  const reactionsByCard = {};
+  reactionRows.forEach(r => {
+    if (!reactionsByCard[r.card_id]) reactionsByCard[r.card_id] = [];
+    reactionsByCard[r.card_id].push(r);
+  });
+
+  const countByCard = {};
+  countRows.forEach(r => { countByCard[r.card_id] = r.n; });
+
+  return cardRows.map(row => rowToCard(
+    row,
+    groupReactions(reactionsByCard[row.id] || []),
+    countByCard[row.id] || 0
+  ));
+}
+
+async function getCard(cardId) {
+  const row = S.cardById.get(cardId);
+  if (!row) return null;
+  const reactions = groupReactions(S.reactionsOfCard.all(cardId));
+  const count = S.commentCountOfCard.get(cardId).n;
+  return rowToCard(row, reactions, count);
+}
+
+async function createCard(boardId, card) {
+  S.insCard.run(
+    card.id, boardId, card.columnId, card.text,
+    card.color || null, card.ownerId || null,
+    card.createdAt, card.modifiedAt
+  );
+  return getCard(card.id);
+}
+
+// Какие поля карточки клиенту разрешено менять и как они называются в базе.
+// Список закрытый: что не перечислено — молча игнорируется.
+const CARD_FIELDS = {
+  text: 'text',
+  color: 'color',
+  columnId: 'column_id',
+  createdAt: 'created_at',
+  modifiedAt: 'modified_at',
+};
+
+async function updateCard(cardId, fields) {
+  const parts = [];
+  const values = [];
+  Object.keys(CARD_FIELDS).forEach(key => {
+    if (Object.prototype.hasOwnProperty.call(fields, key)) {
+      parts.push(CARD_FIELDS[key] + ' = ?');
+      values.push(fields[key]);
+    }
+  });
+  if (parts.length === 0) return getCard(cardId);
+  // Имена столбцов берутся из нашего списка выше, не из данных клиента.
+  db.prepare('UPDATE cards SET ' + parts.join(', ') + ' WHERE id = ?').run(...values, cardId);
+  return getCard(cardId);
+}
+
+async function deleteCard(cardId) {
+  S.delCard.run(cardId);
+}
+
+// Проверка: принадлежит ли колонка этой доске (чтобы карточку нельзя было
+// закинуть в чужую доску, подделав запрос).
+async function columnBelongsToBoard(columnId, boardId) {
+  const col = S.colById.get(columnId);
+  return !!col && col.board_id === boardId;
+}
+
+async function cardBelongsToBoard(cardId, boardId) {
+  const card = S.cardById.get(cardId);
+  return !!card && card.board_id === boardId;
+}
+
+// ============================================================
+//  КОММЕНТАРИИ
+// ============================================================
+
+async function listComments(cardId) {
+  return S.commentsOfCard.all(cardId).map(rowToComment);
+}
+
+async function getComment(commentId) {
+  const row = S.commentById.get(commentId);
+  return row ? rowToComment(row) : null;
+}
+
+async function createComment(cardId, comment) {
+  S.insComment.run(
+    comment.id, cardId, comment.text,
+    comment.ownerId || null, comment.createdAt, comment.modifiedAt
+  );
+  return getComment(comment.id);
+}
+
+async function updateComment(commentId, fields) {
+  const parts = [];
+  const values = [];
+  if (typeof fields.text === 'string') { parts.push('text = ?'); values.push(fields.text); }
+  if (fields.modifiedAt) { parts.push('modified_at = ?'); values.push(fields.modifiedAt); }
+  if (parts.length === 0) return getComment(commentId);
+  db.prepare('UPDATE comments SET ' + parts.join(', ') + ' WHERE id = ?').run(...values, commentId);
+  return getComment(commentId);
+}
+
+async function deleteComment(commentId) {
+  S.delComment.run(commentId);
+}
+
+// ============================================================
+//  РЕАКЦИИ
+// ============================================================
+
+async function toggleReaction(cardId, emoji, userId, add) {
+  if (add) S.addReaction.run(cardId, emoji, userId);
+  else S.removeReaction.run(cardId, emoji, userId);
+}
+
+// ============================================================
+//  ГЛОБАЛЬНЫЕ ЗНАЧЕНИЯ (таймер, баг-ноут)
+// ============================================================
+
+async function getGlobal(key) {
+  const row = S.getGlobal.get(key);
+  if (!row) return null;
+  try { return JSON.parse(row.value); } catch (e) { return null; }
+}
+
+async function setGlobal(key, value) {
+  S.setGlobal.run(key, JSON.stringify(value));
+  return value;
+}
+
+module.exports = {
+  listBoards, getBoard, createBoard, updateBoard, deleteBoard,
+  listCards, getCard, createCard, updateCard, deleteCard,
+  columnBelongsToBoard, cardBelongsToBoard,
+  listComments, getComment, createComment, updateComment, deleteComment,
+  toggleReaction,
+  getGlobal, setGlobal,
+};
+
+ПРОВЕРКА. Создай временный файл server/scripts/smoke.js:
+
+const repo = require('../db/repo');
+
+(async () => {
+  const boardId = 'b_test1';
+  await repo.deleteBoard(boardId); // на случай повторного запуска
+  await repo.createBoard({
+    id: boardId, name: 'Тест', createdAt: Date.now(),
+    cols: [{ id: 'c_a', label: 'Колонка A', s: 0 }, { id: 'c_b', label: 'Колонка B', s: 1 }],
+  });
+
+  await repo.createCard(boardId, {
+    id: 'card1', columnId: 'c_a', text: 'Привет', color: null,
+    ownerId: 'u1', createdAt: Date.now(), modifiedAt: Date.now(),
+  });
+
+  await repo.createComment('card1', {
+    id: 'cm1', text: 'Комментарий', ownerId: 'u1',
+    createdAt: Date.now(), modifiedAt: Date.now(),
+  });
+
+  await repo.toggleReaction('card1', '👍', 'u1', true);
+  await repo.toggleReaction('card1', '👍', 'u2', true);
+  await repo.toggleReaction('card1', '👍', 'u2', true); // повтор — не должен задвоиться
+
+  console.log(JSON.stringify(await repo.listCards(boardId), null, 2));
+
+  await repo.deleteBoard(boardId);
+  console.log('после удаления доски карточек:', (await repo.listCards(boardId)).length);
+})();
+
+Запусти его внутри контейнера:
+       docker compose up -d --build
+       docker compose exec retroboard node server/scripts/smoke.js
+
+  [ ] Выведена карточка с "commentCount": 1
+  [ ] reactions = { "👍": { "users": ["u1","u2"] } } — ровно два, не три
+  [ ] Последняя строка: "после удаления доски карточек: 0"
+      (значит каскадное удаление работает)
+  [ ] Скрипт запускается повторно без ошибок
+  После проверки УДАЛИ файл server/scripts/smoke.js.
+
+
+================================================================================
+ШАГ 6. ДОГОВОРЁННОСТЬ ОБ ОБМЕНЕ СООБЩЕНИЯМИ (справка, писать ничего не надо)
+================================================================================
+
+ОТ БРАУЗЕРА К СЕРВЕРУ (каждое ждёт ответ {ok:true,data} или {ok:false,error}):
+  board:list      { all }                        -> список досок
+  board:join      { boardId }                    -> { board, cards }, вход в комнату
+  board:leave     { boardId }
+  board:create    { board }
+  board:update    { boardId, fields }            fields = {name} или {cols}
+  board:delete    { boardId, adminToken }
+  card:create     { boardId, card }
+  card:update     { boardId, cardId, fields, userId }
+  card:delete     { boardId, cardId, userId, adminToken }
+  comment:list    { cardId }
+  comment:create  { boardId, cardId, comment }
+  comment:update  { boardId, cardId, commentId, fields, userId }
+  comment:delete  { boardId, cardId, commentId, userId, adminToken }
+  reaction:toggle { boardId, cardId, emoji, add, userId }
+  timer:start     { durationSec }
+  timer:stop      { }
+  bug:save        { text }
+
+ОТ СЕРВЕРА К БРАУЗЕРАМ (рассылка):
+  board:changed    { board }
+  board:deleted    { boardId }
+  cards:changed    { changes: [ {type:'added'|'modified', card} |
+                                {type:'removed', cardId} ] }
+  comments:changed { cardId, comments }
+  timer:state      { running, durationSec, startTimestamp, updatedAt }
+  bug:state        { text, updatedAt }
+
+ПРАВИЛА:
+  * Рассылка идёт ВСЕМ в комнате, включая того, кто изменил. У него уже
+    применено своё изменение, повторное применение ничего не ломает,
+    зато состояния гарантированно совпадают.
+  * board:changed и board:deleted шлём вообще всем: список досок слева
+    видят все.
+  * Все даты — обычные числа (миллисекунды) по часам сервера.
+
+
+================================================================================
+ШАГ 7. ОБРАБОТЧИКИ НА СЕРВЕРЕ
+================================================================================
+
+7.1. Создай файл server/rooms.js:
+
+// Имя комнаты для доски. Вынесено отдельно, чтобы не разъехалось.
+function roomOf(boardId) {
+  return 'board:' + boardId;
+}
+module.exports = { roomOf };
+
+7.2. Создай файл server/validate.js:
+
+const config = require('./config');
+
+// Если условие ложно — выбрасываем понятную ошибку.
+// Её текст уйдёт клиенту в ответе {ok:false, error}.
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function checkText(value, name, max) {
+  assert(typeof value === 'string', name + ': ожидалась строка');
+  assert(value.trim().length > 0, name + ': пустой текст');
+  assert(value.length <= (max || config.maxTextLength), name + ': слишком длинный текст');
+}
+
+function checkId(value, name) {
+  assert(typeof value === 'string' && value.length > 0 && value.length <= 100,
+    name + ': некорректный id');
+}
+
+function isAdmin(adminToken) {
+  // Если токен на сервере не задан — админские действия разрешены всем
+  // (то же поведение, что сейчас). На рабочем сервере токен задать обязательно.
+  if (!config.adminToken) return true;
+  return adminToken === config.adminToken;
+}
+
+// Владелец элемента или админ.
+function checkOwner(ownerId, userId, adminToken, action) {
+  if (config.adminToken && isAdmin(adminToken)) return;
+  assert(!ownerId || ownerId === userId, 'Нельзя ' + action + ' чужой элемент');
+}
+
+module.exports = { assert, checkText, checkId, isAdmin, checkOwner };
+
+7.3. Создай файл server/sockets/boards.js:
+
+const repo = require('../db/repo');
+const { roomOf } = require('../rooms');
+const { assert, checkText, checkId, isAdmin } = require('../validate');
+
+module.exports = function registerBoards(io, socket, handle) {
+
+  handle('board:list', async ({ all }) => {
+    return repo.listBoards(!!all);
+  });
+
+  handle('board:join', async ({ boardId }) => {
+    checkId(boardId, 'boardId');
+    const board = await repo.getBoard(boardId);
+    assert(board, 'Доска не найдена');
+
+    // Выходим из комнаты прошлой доски, чтобы не получать чужие события.
+    socket.rooms.forEach(room => {
+      if (room.indexOf('board:') === 0) socket.leave(room);
+    });
+    socket.join(roomOf(boardId));
+
+    const cards = await repo.listCards(boardId);
+    return { board, cards };
+  });
+
+  handle('board:leave', async ({ boardId }) => {
+    if (boardId) socket.leave(roomOf(boardId));
+    return { left: true };
+  });
+
+  handle('board:create', async ({ board }) => {
+    assert(board && typeof board === 'object', 'Не передана доска');
+    checkId(board.id, 'board.id');
+    checkText(board.name, 'название доски', 200);
+    assert(Array.isArray(board.cols), 'board.cols должен быть массивом');
+
+    const created = await repo.createBoard({
+      id: board.id,
+      name: board.name.trim(),
+      createdAt: Number(board.createdAt) || Date.now(),
+      cols: board.cols.map(c => ({ id: c.id, label: String(c.label || ''), s: c.s })),
+    });
+
+    io.emit('board:changed', { board: created });
+    return created;
+  });
+
+  handle('board:update', async ({ boardId, fields }) => {
+    checkId(boardId, 'boardId');
+    assert(fields && typeof fields === 'object', 'Нет полей для обновления');
+    assert(await repo.getBoard(boardId), 'Доска не найдена');
+
+    if (typeof fields.name === 'string') checkText(fields.name, 'название доски', 200);
+    if (fields.cols) {
+      assert(Array.isArray(fields.cols), 'cols должен быть массивом');
+      assert(fields.cols.length <= 30, 'Слишком много колонок');
+      fields.cols.forEach(c => checkId(c.id, 'col.id'));
+    }
+
+    const updated = await repo.updateBoard(boardId, fields);
+    io.emit('board:changed', { board: updated });
+    return updated;
+  });
+
+  handle('board:delete', async ({ boardId, adminToken }) => {
+    checkId(boardId, 'boardId');
+    assert(isAdmin(adminToken), 'Удалять доски может только админ');
+    await repo.deleteBoard(boardId);
+    io.emit('board:deleted', { boardId });
+    return { boardId };
+  });
+};
+
+7.4. Создай файл server/sockets/cards.js:
+
+const repo = require('../db/repo');
+const { roomOf } = require('../rooms');
+const { assert, checkText, checkId, checkOwner } = require('../validate');
+
+module.exports = function registerCards(io, socket, handle) {
+
+  handle('card:create', async ({ boardId, card }) => {
+    checkId(boardId, 'boardId');
+    assert(card && typeof card === 'object', 'Не передана карточка');
+    checkId(card.id, 'card.id');
+    checkText(card.text, 'текст карточки');
+    assert(await repo.columnBelongsToBoard(card.columnId, boardId),
+      'Колонка не принадлежит этой доске');
+
+    const now = Date.now();
+    const created = await repo.createCard(boardId, {
+      id: card.id,
+      columnId: card.columnId,
+      text: card.text,
+      color: card.color || null,
+      ownerId: card.ownerId || null,
+      createdAt: Number(card.createdAt) || now,
+      modifiedAt: Number(card.modifiedAt) || now,
+    });
+
+    io.to(roomOf(boardId)).emit('cards:changed', {
+      changes: [{ type: 'added', card: created }],
+    });
+    return created;
+  });
+
+  handle('card:update', async ({ boardId, cardId, fields, userId }) => {
+    checkId(boardId, 'boardId');
+    checkId(cardId, 'cardId');
+    assert(fields && typeof fields === 'object', 'Нет полей для обновления');
+
+    const existing = await repo.getCard(cardId);
+    assert(existing, 'Карточка не найдена');
+    assert(await repo.cardBelongsToBoard(cardId, boardId), 'Карточка не из этой доски');
+
+    if (typeof fields.text === 'string') {
+      checkText(fields.text, 'текст карточки');
+      // Текст меняет только владелец. Перетаскивание (columnId) и цвет
+      // разрешены всем — это общая работа над доской, так было и раньше.
+      checkOwner(existing.ownerId, userId, null, 'редактировать');
+    }
+    if (fields.columnId) {
+      assert(await repo.columnBelongsToBoard(fields.columnId, boardId),
+        'Колонка не принадлежит этой доске');
+    }
+
+    const updated = await repo.updateCard(cardId, fields);
+    io.to(roomOf(boardId)).emit('cards:changed', {
+      changes: [{ type: 'modified', card: updated }],
+    });
+    return updated;
+  });
+
+  handle('card:delete', async ({ boardId, cardId, userId, adminToken }) => {
+    checkId(boardId, 'boardId');
+    checkId(cardId, 'cardId');
+    const existing = await repo.getCard(cardId);
+    if (!existing) return { cardId }; // уже удалена — это не ошибка
+    assert(await repo.cardBelongsToBoard(cardId, boardId), 'Карточка не из этой доски');
+    checkOwner(existing.ownerId, userId, adminToken, 'удалить');
+
+    await repo.deleteCard(cardId);
+    io.to(roomOf(boardId)).emit('cards:changed', {
+      changes: [{ type: 'removed', cardId: cardId }],
+    });
+    return { cardId };
+  });
+};
+
+7.5. Создай файл server/sockets/comments.js:
+
+const repo = require('../db/repo');
+const { roomOf } = require('../rooms');
+const { assert, checkText, checkId, checkOwner } = require('../validate');
+
+// После любого изменения комментариев отправляем:
+//   1) полный список комментариев карточки,
+//   2) саму карточку — у неё изменился commentCount.
+async function broadcastComments(io, boardId, cardId) {
+  const comments = await repo.listComments(cardId);
+  io.to(roomOf(boardId)).emit('comments:changed', { cardId, comments });
+
+  const card = await repo.getCard(cardId);
+  if (card) {
+    io.to(roomOf(boardId)).emit('cards:changed', {
+      changes: [{ type: 'modified', card }],
+    });
+  }
+  return comments;
+}
+
+module.exports = function registerComments(io, socket, handle) {
+
+  handle('comment:list', async ({ cardId }) => {
+    checkId(cardId, 'cardId');
+    return repo.listComments(cardId);
+  });
+
+  handle('comment:create', async ({ boardId, cardId, comment }) => {
+    checkId(boardId, 'boardId');
+    checkId(cardId, 'cardId');
+    assert(comment && typeof comment === 'object', 'Не передан комментарий');
+    checkId(comment.id, 'comment.id');
+    checkText(comment.text, 'текст комментария');
+    assert(await repo.cardBelongsToBoard(cardId, boardId), 'Карточка не из этой доски');
+
+    const now = Date.now();
+    await repo.createComment(cardId, {
+      id: comment.id,
+      text: comment.text,
+      ownerId: comment.ownerId || null,
+      createdAt: Number(comment.createdAt) || now,
+      modifiedAt: Number(comment.modifiedAt) || now,
+    });
+
+    return broadcastComments(io, boardId, cardId);
+  });
+
+  handle('comment:update', async ({ boardId, cardId, commentId, fields, userId }) => {
+    checkId(commentId, 'commentId');
+    const existing = await repo.getComment(commentId);
+    assert(existing, 'Комментарий не найден');
+    if (typeof fields.text === 'string') checkText(fields.text, 'текст комментария');
+    checkOwner(existing.ownerId, userId, null, 'редактировать');
+
+    await repo.updateComment(commentId, fields);
+    return broadcastComments(io, boardId, cardId);
+  });
+
+  handle('comment:delete', async ({ boardId, cardId, commentId, userId, adminToken }) => {
+    checkId(commentId, 'commentId');
+    const existing = await repo.getComment(commentId);
+    if (!existing) return [];
+    checkOwner(existing.ownerId, userId, adminToken, 'удалить');
+
+    await repo.deleteComment(commentId);
+    return broadcastComments(io, boardId, cardId);
+  });
+};
+
+7.6. Создай файл server/sockets/reactions.js:
+
+const repo = require('../db/repo');
+const { roomOf } = require('../rooms');
+const { assert, checkId } = require('../validate');
+
+module.exports = function registerReactions(io, socket, handle) {
+
+  handle('reaction:toggle', async ({ boardId, cardId, emoji, add, userId }) => {
+    checkId(boardId, 'boardId');
+    checkId(cardId, 'cardId');
+    checkId(userId, 'userId');
+    assert(typeof emoji === 'string' && emoji.length > 0 && emoji.length <= 16,
+      'Некорректная реакция');
+    assert(await repo.cardBelongsToBoard(cardId, boardId), 'Карточка не из этой доски');
+
+    await repo.toggleReaction(cardId, emoji, userId, !!add);
+
+    const card = await repo.getCard(cardId);
+    io.to(roomOf(boardId)).emit('cards:changed', {
+      changes: [{ type: 'modified', card }],
+    });
+    return card;
+  });
+};
+
+7.7. Создай файл server/sockets/timer.js:
+
+const repo = require('../db/repo');
+
+const DEFAULT_TIMER = { running: false, durationSec: 300, startTimestamp: 0, updatedAt: 0 };
+
+async function getTimer() {
+  return (await repo.getGlobal('timer')) || DEFAULT_TIMER;
+}
+
+module.exports = function registerTimer(io, socket, handle) {
+
+  handle('timer:start', async ({ durationSec }) => {
+    // Ограничиваем: от 1 секунды до 24 часов.
+    let seconds = Number(durationSec) || 300;
+    if (seconds < 1) seconds = 1;
+    if (seconds > 24 * 60 * 60) seconds = 24 * 60 * 60;
+
+    const now = Date.now(); // время сервера — замена serverTimestamp()
+    const value = { running: true, durationSec: seconds, startTimestamp: now, updatedAt: now };
+    await repo.setGlobal('timer', value);
+    io.emit('timer:state', value);
+    return value;
+  });
+
+  handle('timer:stop', async () => {
+    const prev = await getTimer();
+    const value = Object.assign({}, prev, { running: false, updatedAt: Date.now() });
+    await repo.setGlobal('timer', value);
+    io.emit('timer:state', value);
+    return value;
+  });
+};
+
+module.exports.getTimer = getTimer;
+
+7.8. Создай файл server/sockets/bugs.js:
+
+const repo = require('../db/repo');
+
+async function getBug() {
+  return (await repo.getGlobal('bugReport')) || { text: '', updatedAt: 0 };
+}
+
+module.exports = function registerBugs(io, socket, handle) {
+  handle('bug:save', async ({ text }) => {
+    const value = {
+      text: String(text || '').slice(0, 20000),
+      updatedAt: Date.now(),
+    };
+    await repo.setGlobal('bugReport', value);
+    io.emit('bug:state', value);
+    return value;
+  });
+};
+
+module.exports.getBug = getBug;
+
+7.9. Создай файл server/sockets/index.js:
+
+const registerBoards = require('./boards');
+const registerCards = require('./cards');
+const registerComments = require('./comments');
+const registerReactions = require('./reactions');
+const registerTimer = require('./timer');
+const registerBugs = require('./bugs');
+
+// Простая защита от потока запросов: не больше 60 действий за 10 секунд
+// с одного подключения. Обычному человеку столько не нащёлкать.
+function makeRateLimiter() {
+  let windowStart = Date.now();
+  let count = 0;
+  return function allow() {
+    const now = Date.now();
+    if (now - windowStart > 10000) { windowStart = now; count = 0; }
+    count += 1;
+    return count <= 60;
+  };
+}
+
+module.exports = function registerSockets(io) {
+  io.on('connection', async socket => {
+    console.log('подключился клиент', socket.id);
+    const allow = makeRateLimiter();
+
+    // Обёртка вокруг каждого обработчика: ловит ошибки и всегда отвечает клиенту.
+    function handle(event, fn) {
+      socket.on(event, async (payload, ack) => {
+        try {
+          if (!allow()) throw new Error('Слишком много запросов, подождите немного');
+          const data = await fn(payload || {});
+          if (typeof ack === 'function') ack({ ok: true, data: data });
+        } catch (err) {
+          console.error('[' + event + ']', err.message);
+          if (typeof ack === 'function') ack({ ok: false, error: err.message });
+        }
+      });
+    }
+
+    registerBoards(io, socket, handle);
+    registerCards(io, socket, handle);
+    registerComments(io, socket, handle);
+    registerReactions(io, socket, handle);
+    registerTimer(io, socket, handle);
+    registerBugs(io, socket, handle);
+
+    // Сразу отдаём общее состояние: таймер и баг-ноут.
+    socket.emit('timer:state', await registerTimer.getTimer());
+    socket.emit('bug:state', await registerBugs.getBug());
+
+    socket.on('disconnect', () => console.log('отключился клиент', socket.id));
+  });
+};
+
+7.10. Подключи обработчики. В файле server/index.js
+      НАЙДИ строку:
+          require('./db/connection');
+      ЗАМЕНИ НА:
+          require('./db/connection');
+          const registerSockets = require('./sockets');
+
+      НАЙДИ строку:
+          server.listen(config.port, () => {
+      ВСТАВЬ ПЕРЕД НЕЙ отдельной строкой:
+          registerSockets(io);
+
+ПРОВЕРКА:
+  [ ] docker compose up -d --build проходит без ошибок
+  [ ] docker compose logs показывает "RetroBoard слушает порт 3000"
+  [ ] Сайт по-прежнему открывается (он ещё на Firebase — так и надо)
+
+
+================================================================================
+ШАГ 8. ФРОНТЕНД: ПЕРЕКЛЮЧАЕМСЯ С FIREBASE НА СВОЙ СЕРВЕР
+================================================================================
+
+Самый ответственный шаг. Делай строго по подпунктам.
+Напоминание: старый сайт защищён ШАГОМ 0, эти правки его не касаются.
+
+--- 8.1. Переименуй флаг подключения ---
+
+По всему коду встречается переменная firebaseOk. Переименуем её в serverOk
+одной командой (выполнять из корня проекта):
+
+    sed -i '' 's/firebaseOk/serverOk/g' js/*.js
+
+ПРОВЕРКА:
+  [ ] grep -rn "firebaseOk" js/    ничего не находит
+  [ ] grep -rn "serverOk" js/      находит примерно 15 мест
+
+--- 8.2. Удали настройки Firebase ---
+
+В файле js/constants.js удали строки 1-13: комментарий и весь блок
+const FIREBASE_CONFIG = {...};
+Остальное в файле не трогай.
+
+--- 8.3. Замени js/firebase.js на js/api.js ---
+
+    git rm js/firebase.js
+
+Создай файл js/api.js:
+
+/**
+ * Связь с сервером (раньше здесь был Firebase).
+ * Имена функций сохранены специально: остальной код вызывает их как раньше.
+ */
+
+let socket = null;
+let serverOk = false;
+
+/** Админ-токен хранится в браузере. Задаётся один раз через консоль:
+ *  localStorage.setItem('rb.adminToken', 'значение-из-настроек-сервера') */
+function getAdminToken() {
+  try { return localStorage.getItem('rb.adminToken') || ''; } catch (e) { return ''; }
+}
+
+/** Создаёт соединение и вешает обработчики сообщений от сервера. */
+function initApi() {
+  socket = io();
+
+  socket.on('connect', () => {
+    serverOk = true;
+    setSyncBadge('ok', 'Подключено');
+    // Если связь обрывалась и восстановилась — заново входим в комнату доски
+    // и перезагружаем её, чтобы не пропустить изменения.
+    if (state.activeBoardId) loadBoardCards(state.activeBoardId);
+  });
+
+  socket.on('disconnect', () => {
+    serverOk = false;
+    setSyncBadge('offline', 'Нет связи');
+  });
+
+  socket.on('connect_error', () => {
+    serverOk = false;
+    setSyncBadge('offline', 'Нет связи');
+  });
+
+  socket.on('board:changed', data => handleBoardChanged(data.board));
+  socket.on('board:deleted', data => handleBoardDeleted(data.boardId));
+  socket.on('cards:changed', data => handleCardsChanged(data.changes));
+  socket.on('comments:changed', data => handleCommentsChanged(data.cardId, data.comments));
+  socket.on('timer:state', data => handleTimerState(data));
+  socket.on('bug:state', data => handleBugState(data));
+}
+
+/** Ждём соединения не дольше указанного времени (мс). */
+function waitForConnect(timeoutMs) {
+  return new Promise(resolve => {
+    if (serverOk) { resolve(true); return; }
+    const timer = setTimeout(() => resolve(false), timeoutMs);
+    socket.once('connect', () => { clearTimeout(timer); resolve(true); });
+  });
+}
+
+/** Отправить событие серверу и дождаться ответа. */
+function emit(event, payload) {
+  return new Promise((resolve, reject) => {
+    if (!socket || !serverOk) { reject(new Error('Нет связи с сервером')); return; }
+    socket.emit(event, payload || {}, response => {
+      if (response && response.ok) resolve(response.data);
+      else reject(new Error((response && response.error) || 'Ошибка сервера'));
+    });
+  });
+}
+
+// --- значок синхронизации в шапке ---
+
+let _syncBadgeTimer = null;
+
+function resetSyncBadge() {
+  clearTimeout(_syncBadgeTimer);
+  _syncBadgeTimer = setTimeout(() => {
+    if (serverOk) setSyncBadge('ok', 'Подключено');
+  }, 2000);
+}
+
+async function fbWithSyncBadge(asyncFn) {
+  if (!serverOk) return;
+  setSyncBadge('syncing', 'Сохранение…');
+  try {
+    const result = await asyncFn();
+    setSyncBadge('ok', 'Сохранено');
+    resetSyncBadge();
+    return result;
+  } catch (e) {
+    console.error(e);
+    setSyncBadge('offline', 'Ошибка');
+    resetSyncBadge();
+    showToast('Не сохранено: ' + e.message);
+  }
+}
+
+// --- ЧТЕНИЕ ---
+
+function apiListBoards(all) {
+  return emit('board:list', { all: !!all });
+}
+
+function joinBoard(boardId) {
+  return emit('board:join', { boardId: boardId });
+}
+
+function apiListComments(cardId) {
+  return emit('comment:list', { cardId: cardId });
+}
+
+/** Карточки другой доски (нужно при копировании доски). */
+async function apiListCards(boardId) {
+  const result = await emit('board:join', { boardId: boardId });
+  return result.cards;
+}
+
+// --- ЗАПИСЬ (имена как в старом firebase.js) ---
+
+async function fbSave(board) {
+  await fbWithSyncBadge(() => emit('board:create', { board: board }));
+}
+
+async function fbUpdateBoard(boardId, fields) {
+  await fbWithSyncBadge(() => emit('board:update', { boardId: boardId, fields: fields }));
+}
+
+async function fbDel(boardId) {
+  await fbWithSyncBadge(() => emit('board:delete', {
+    boardId: boardId, adminToken: getAdminToken(),
+  }));
+}
+
+async function fbSaveCard(boardId, card) {
+  await fbWithSyncBadge(() => emit('card:create', { boardId: boardId, card: card }));
+}
+
+async function fbUpdateCard(boardId, cardId, fields) {
+  await fbWithSyncBadge(() => emit('card:update', {
+    boardId: boardId, cardId: cardId, fields: fields, userId: getClientId(),
+  }));
+}
+
+async function fbDelCard(boardId, cardId) {
+  await fbWithSyncBadge(() => emit('card:delete', {
+    boardId: boardId, cardId: cardId, userId: getClientId(), adminToken: getAdminToken(),
+  }));
+}
+
+async function fbSaveComment(boardId, cardId, comment) {
+  await fbWithSyncBadge(() => emit('comment:create', {
+    boardId: boardId, cardId: cardId, comment: comment,
+  }));
+}
+
+async function fbUpdateComment(boardId, cardId, commentId, fields) {
+  await fbWithSyncBadge(() => emit('comment:update', {
+    boardId: boardId, cardId: cardId, commentId: commentId,
+    fields: fields, userId: getClientId(),
+  }));
+}
+
+async function fbDelComment(boardId, cardId, commentId) {
+  await fbWithSyncBadge(() => emit('comment:delete', {
+    boardId: boardId, cardId: cardId, commentId: commentId,
+    userId: getClientId(), adminToken: getAdminToken(),
+  }));
+}
+
+async function fbUpdateReaction(boardId, cardId, emoji, add, userId) {
+  await fbWithSyncBadge(() => emit('reaction:toggle', {
+    boardId: boardId, cardId: cardId, emoji: emoji, add: add, userId: userId,
+  }));
+}
+
+/** Счётчик комментариев теперь считает сервер. Заглушка оставлена,
+ *  чтобы не менять js/comments.js. */
+async function fbUpdateCommentCount() {}
+
+/** Выход из комнаты доски (вызывается при удалении активной доски). */
+function unsubscribeBoardDoc() {
+  if (socket && serverOk && state.activeBoardId) {
+    socket.emit('board:leave', { boardId: state.activeBoardId });
+  }
+}
+
+// --- ТАЙМЕР И БАГ-НОУТ ---
+
+function apiStartTimer(durationSec) {
+  return emit('timer:start', { durationSec: durationSec });
+}
+
+function apiStopTimer() {
+  return emit('timer:stop', {});
+}
+
+function apiSaveBug(text) {
+  return emit('bug:save', { text: text });
+}
+
+--- 8.4. Правки в index.html ---
+
+НАЙДИ:
+  <!-- Firebase -->
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+ЗАМЕНИ НА:
+  <!-- Socket.IO: файл отдаёт наш собственный сервер, интернет не нужен -->
+  <script src="/socket.io/socket.io.js"></script>
+
+НАЙДИ:
+  <script src="js/firebase.js"></script>
+ЗАМЕНИ НА:
+  <script src="js/api.js"></script>
+
+Остальные <script> не трогай — порядок важен.
+
+--- 8.5. Правки в js/app.js ---
+
+(а) НАЙДИ функцию handleActiveBoardSnapshot — ЗАМЕНИ ЕЁ ЦЕЛИКОМ
+    на две функции:
+
+/** Сервер сообщил, что доска создана или изменена. */
+function handleBoardChanged(board) {
+  if (!board || !board.id) return;
+  state.boards[board.id] = board;
+  if (state.activeBoardId === board.id) renderBoard();
+  renderSidebar();
+}
+
+/** Сервер сообщил, что доска удалена. */
+function handleBoardDeleted(boardId) {
+  delete state.boards[boardId];
+  delete state.boardCardsCache[boardId];
+  if (state.activeBoardId === boardId) {
+    state.activeBoardId = null;
+    state.cards = {};
+    state.comments = {};
+    showEmpty();
+  }
+  renderSidebar();
+}
+
+(б) НАЙДИ функцию loadBoards — ЗАМЕНИ ЦЕЛИКОМ на:
+
+async function loadBoards(all) {
+  if (!serverOk) return;
+  state.boardsLoading = true;
+  renderSidebar();
+  try {
+    const list = await apiListBoards(all);
+    state.boards = {};
+    list.forEach(board => { state.boards[board.id] = board; });
+    state.boardsLoadedAll = !!all || list.length < 5;
+  } catch (error) {
+    console.error('Не удалось загрузить доски:', error);
+  }
+  state.boardsLoading = false;
+  renderSidebar();
+}
+
+(в) НАЙДИ функцию cleanEmptyReactions — УДАЛИ ЕЁ ЦЕЛИКОМ.
+    Сервер никогда не присылает пустые реакции, чистить нечего.
+
+(г) НАЙДИ функцию handleCardsSnapshot — ЗАМЕНИ ЦЕЛИКОМ на:
+
+/**
+ * Сервер прислал список изменений карточек.
+ * changes: [{type:'added'|'modified', card} | {type:'removed', cardId}]
+ */
+function handleCardsChanged(changes) {
+  changes.forEach(change => {
+    if (change.type === 'added' || change.type === 'modified') {
+      state.cards[change.card.id] = change.card;
+    } else if (change.type === 'removed') {
+      delete state.cards[change.cardId];
+    }
+  });
+
+  if (state.activeBoardId) {
+    const board = state.boards[state.activeBoardId];
+    if (board && board.cols) {
+      const colIds = new Set(board.cols.map(c => c.id));
+      const filtered = {};
+      Object.keys(state.cards).forEach(id => {
+        if (colIds.has(state.cards[id].columnId)) filtered[id] = state.cards[id];
+      });
+      state.boardCardsCache[state.activeBoardId] = filtered;
+    } else {
+      state.boardCardsCache[state.activeBoardId] = Object.assign({}, state.cards);
+    }
+  }
+  scheduleRenderBoard();
+}
+
+(д) НАЙДИ функцию makeCommentsHandler — ЗАМЕНИ ЦЕЛИКОМ на:
+
+/** Сервер прислал новый список комментариев карточки. */
+function handleCommentsChanged(cardId, comments) {
+  state.comments[cardId] = comments;
+  saveCommentsCache(cardId);
+  scheduleRenderBoard();
+}
+
+(е) НАЙДИ функцию loadBoardCards — ЗАМЕНИ ЦЕЛИКОМ на:
+
+/** Открывает доску: входит в её "комнату" на сервере и забирает карточки. */
+async function loadBoardCards(boardId) {
+  state.comments = {};
+
+  const inner = document.getElementById('boardInner');
+  if (inner) inner.classList.add('board-loading');
+
+  if (!serverOk) {
+    // Нет связи — показываем то, что осталось в памяти.
+    state.cards = Object.assign({}, state.boardCardsCache[boardId] || {});
+    if (inner) inner.classList.remove('board-loading');
+    renderBoard();
+    return;
+  }
+
+  try {
+    const result = await joinBoard(boardId);
+    if (result.board) state.boards[boardId] = result.board;
+    state.cards = {};
+    result.cards.forEach(card => { state.cards[card.id] = card; });
+    state.boardCardsCache[boardId] = Object.assign({}, state.cards);
+  } catch (error) {
+    console.error('Не удалось открыть доску:', error);
+    state.cards = Object.assign({}, state.boardCardsCache[boardId] || {});
+  }
+
+  if (inner) inner.classList.remove('board-loading');
+  renderBoard();
+}
+
+(ж) В функции boot НАЙДИ строку:
+        initFirebase();
+    ЗАМЕНИ НА:
+        initApi();
+
+    В той же функции НАЙДИ блок:
+        if (serverOk) {
+          await loadBoards(false);
+          if (typeof subscribeBugReport === 'function') subscribeBugReport();
+        } else {
+          lsLoad();
+          if (typeof loadBugReportLocal === 'function') loadBugReportLocal();
+        }
+    ЗАМЕНИ НА:
+        // Соединение устанавливается не мгновенно — подождём, но не вечно.
+        await waitForConnect(3000);
+        if (serverOk) {
+          await loadBoards(false);
+        } else {
+          lsLoad();
+          if (typeof loadBugReportLocal === 'function') loadBugReportLocal();
+        }
+
+--- 8.6. Правки в js/sidebar.js ---
+
+В функции selectBoard НАЙДИ строку:
+    subscribeBoardDoc(id, handleActiveBoardSnapshot, error => console.error(error));
+УДАЛИ ЕЁ ЦЕЛИКОМ. Вход в комнату теперь происходит внутри loadBoardCards,
+которая вызывается следующей строкой.
+
+--- 8.7. Правки в js/comments.js ---
+
+НАЙДИ функцию loadComments — ЗАМЕНИ ЦЕЛИКОМ на:
+
+/** Загружает комментарии карточки с сервера. */
+async function loadComments(cardId) {
+  const board = curBoard();
+  if (!board || !serverOk) return;
+
+  const alreadyCached = state.comments[cardId] && state.comments[cardId].length > 0;
+  if (alreadyCached) return;
+
+  state._loadingComments.add(cardId);
+  renderBoard();
+
+  try {
+    state.comments[cardId] = await apiListComments(cardId);
+  } catch (error) {
+    console.error('Не удалось загрузить комментарии:', error);
+    state.comments[cardId] = [];
+  }
+
+  state._loadingComments.delete(cardId);
+  saveCommentsCache(cardId);
+  renderBoard();
+}
+
+Больше в этом файле НИЧЕГО не меняем: fbUpdateCommentCount осталась
+заглушкой, а блок отписки в toggleComments просто ничего не делает.
+
+--- 8.8. Правки в js/boards.js ---
+
+(а) В функции doCreateBoard НАЙДИ блок:
+        if (sourceCards.length === 0 && serverOk) {
+          try {
+            const snap = await cardsCol(sourceBoardId).get();
+            sourceCards = [];
+            snap.forEach(doc => {
+              const data = doc.data();
+              if (data.columnId === lastCol.id) sourceCards.push(data);
+            });
+          } catch (e) {
+            console.error('Error loading source board cards:', e);
+          }
+        }
+    ЗАМЕНИ НА:
+        if (sourceCards.length === 0 && serverOk) {
+          try {
+            const all = await apiListCards(sourceBoardId);
+            sourceCards = all.filter(c => c.columnId === lastCol.id);
+          } catch (e) {
+            console.error('Не удалось загрузить карточки доски-источника:', e);
+          }
+        }
+
+(б) В функции doDelBoard НАЙДИ блок:
+        if (serverOk) {
+          try {
+            const cardsSnapshot = await cardsCol(boardId).get();
+            const batch = db.batch();
+            cardsSnapshot.forEach(doc => batch.delete(doc.ref));
+            await batch.commit();
+          } catch (e) {
+            console.error('Error deleting cards subcollection:', e);
+          }
+        }
+    УДАЛИ ЕГО ЦЕЛИКОМ. Карточки удалит сама база (каскад).
+
+--- 8.9. Правки в js/timer.js ---
+
+(а) В функции computeRemainingSeconds НАЙДИ строку:
+        const startTime = data.startTimestamp.toMillis ? data.startTimestamp.toMillis() : data.startTimestamp;
+    ЗАМЕНИ НА:
+        const startTime = data.startTimestamp;
+
+(б) НАЙДИ функцию subscribeGlobalTimer — ЗАМЕНИ ЦЕЛИКОМ на:
+
+/**
+ * Сервер прислал состояние таймера. Логика та же, что была раньше:
+ * тикаем локально, а точку отсчёта берём с сервера.
+ */
+function handleTimerState(data) {
+  if (!data || !data.running) {
+    if (state.timerInterval) {
+      clearInterval(state.timerInterval);
+      state.timerInterval = null;
+    }
+    state.timerRunning = false;
+    state.localTimerSeconds = (data && data.durationSec) || 300;
+    updateGlobalTimerUI(state.localTimerSeconds);
+    return;
+  }
+
+  const remaining = computeRemainingSeconds(data);
+  state.localTimerSeconds = remaining;
+  updateGlobalTimerUI(state.localTimerSeconds);
+
+  if (remaining <= 0) {
+    if (state.timerRunning) stopGlobalTimer();
+    return;
+  }
+
+  if (!state.timerRunning) {
+    if (state.timerInterval) clearInterval(state.timerInterval);
+    state.timerRunning = true;
+    state.timerInterval = setInterval(() => {
+      if (!state.timerRunning) return;
+      if (state.localTimerSeconds > 0) {
+        state.localTimerSeconds = Math.max(0, state.localTimerSeconds - 1);
+        updateGlobalTimerUI(state.localTimerSeconds);
+        if (state.localTimerSeconds <= 0) stopGlobalTimer();
+      }
+    }, 1000);
+  }
+}
+
+(в) НАЙДИ функции startGlobalTimer и stopGlobalTimer — ЗАМЕНИ ОБЕ на:
+
+async function startGlobalTimer(durationSec) {
+  if (!serverOk) {
+    showToast('Нет связи с сервером, таймер не запущен');
+    return;
+  }
+  try {
+    await apiStartTimer(durationSec);
+    showToast('Таймер запущен на ' + Math.floor(durationSec / 60) + ' мин');
+  } catch (e) {
+    showToast('Не удалось запустить таймер');
+  }
+}
+
+async function stopGlobalTimer() {
+  if (state.timerInterval) {
+    clearInterval(state.timerInterval);
+    state.timerInterval = null;
+  }
+  state.timerRunning = false;
+  if (!serverOk) return;
+  try {
+    await apiStopTimer();
+    showToast('Таймер остановлен');
+  } catch (e) {
+    showToast('Не удалось остановить таймер');
+  }
+}
+
+(г) НАЙДИ функцию initGlobalTimer — ЗАМЕНИ ЦЕЛИКОМ на:
+
+function initGlobalTimer() {
+  // Состояние таймера сервер присылает сам сразу после подключения.
+  // Здесь только показываем значение по умолчанию, пока оно не пришло.
+  if (!serverOk) {
+    state.localTimerSeconds = 300;
+    state.timerRunning = false;
+    updateGlobalTimerUI(state.localTimerSeconds);
+  }
+}
+
+--- 8.10. Правки в js/bugs.js ---
+
+(а) НАЙДИ функции bugDocRef, fbSaveBugReport и subscribeBugReport —
+    УДАЛИ ВСЕ ТРИ. Вместо них добавь в начало файла:
+
+/** Сервер прислал текст баг-ноута. */
+function handleBugState(data) {
+  state.bugReportText = (data && data.text) ? data.text : '';
+  const textarea = document.getElementById('bugReportTextarea');
+  const overlay = document.getElementById('bugOverlay');
+  if (textarea && overlay && overlay.classList.contains('open')) {
+    // Не затираем текст, который человек прямо сейчас печатает.
+    if (document.activeElement !== textarea) textarea.value = state.bugReportText;
+  }
+}
+
+(б) В функции saveBugReport НАЙДИ строку:
+        fbSaveBugReport(text);
+    ЗАМЕНИ НА:
+        apiSaveBug(text);
+
+--- ПРОВЕРКА ШАГА 8 (большая, делать внимательно) ---
+
+Пересобери: docker compose up -d --build
+Открой ДВА окна браузера на http://localhost:3000
+(второе лучше в режиме инкогнито — тогда там будет другой пользователь).
+
+  [ ] В консоли браузера (F12) нет красных ошибок
+  [ ] grep -rn "firebase" js/ index.html — ничего не находит
+  [ ] Значок в шапке показывает "Подключено"
+  [ ] Создание доски: появилась в обоих окнах
+  [ ] Переименование доски: изменилось в обоих окнах
+  [ ] Добавление карточки: появилась в обоих окнах
+  [ ] Редактирование текста карточки: изменилось в обоих
+  [ ] Смена цвета карточки: изменилась в обоих
+  [ ] Удаление своей карточки: исчезла в обоих
+  [ ] Попытка удалить ЧУЖУЮ карточку (из окна инкогнито): предупреждение,
+      карточка на месте
+  [ ] Перетаскивание карточки в другую колонку: переехала в обоих окнах
+  [ ] Реакция (эмодзи): счётчик вырос в обоих окнах
+  [ ] Повторное нажатие той же реакции: счётчик уменьшился, не ушёл в минус
+  [ ] Комментарий: появился в обоих окнах, счётчик на карточке верный
+  [ ] Удаление комментария: счётчик уменьшился в обоих окнах
+  [ ] Колонки: добавление, переименование, смена цвета, удаление —
+      всё видно в обоих окнах
+  [ ] Копирование доски: карточки скопировались
+  [ ] Удаление доски: исчезла в обоих окнах, карточек не осталось:
+        docker compose exec retroboard node -e "const{db}=require('/app/server/db/connection');console.log(db.prepare('SELECT COUNT(*) n FROM cards').get())"
+  [ ] Таймер: запуск в одном окне -> идёт в обоих, расхождение меньше секунды
+  [ ] Перезагрузка страницы во время таймера: остаток верный
+  [ ] Баг-ноут: сохранился и виден во втором окне
+  [ ] Экспорт в PDF работает
+  [ ] docker compose stop: значок стал "Нет связи", страница не упала
+  [ ] docker compose start: значок сам вернулся в "Подключено",
+      доска перезагрузилась
+  [ ] docker compose restart: после перезапуска все данные на месте
+  [ ] СТАРЫЙ САЙТ на GitHub Pages всё ещё работает
+
+
+================================================================================
+ШАГ 9. УБИРАЕМ ЗАВИСИМОСТЬ ОТ ИНТЕРНЕТА
+================================================================================
+
+Сейчас index.html тянет две библиотеки из интернета:
+    https://cdn.jsdelivr.net/npm/html2canvas-pro@2.2.4/...
+    https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/...
+В закрытой сети компании они могут не открыться, и экспорт в PDF молча
+перестанет работать.
+
+9.1. Скачай файлы в проект:
+
+       mkdir -p js/vendor
+       curl -L -o js/vendor/html2canvas-pro.min.js \
+         https://cdn.jsdelivr.net/npm/html2canvas-pro@2.2.4/dist/html2canvas-pro.min.js
+       curl -L -o js/vendor/jspdf.umd.min.js \
+         https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
+
+9.2. В index.html НАЙДИ:
+       <script src="https://cdn.jsdelivr.net/npm/html2canvas-pro@2.2.4/dist/html2canvas-pro.min.js"></script>
+       <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+     ЗАМЕНИ НА:
+       <script src="js/vendor/html2canvas-pro.min.js"></script>
+       <script src="js/vendor/jspdf.umd.min.js"></script>
+
+9.3. Файлы в js/vendor/ ОБЯЗАТЕЛЬНО коммитим в git.
+
+ПРОВЕРКА:
+  [ ] docker compose up -d --build, экспорт доски в PDF работает
+  [ ] F12 -> вкладка Network, перезагрузи страницу: нет ни одного
+      запроса на чужой домен, всё только с localhost
+
+
+================================================================================
+ШАГ 10. ПЕРЕНОС СТАРЫХ ДАННЫХ ИЗ FIREBASE (если нужен)
+================================================================================
+
+Делается один раз. Скрипт ТОЛЬКО ЧИТАЕТ из Firestore, ничего там не меняет
+и не удаляет — старый сайт не пострадает.
+
+Две команды: сначала "выгрузка" (скачали всё в JSON-файл), потом "загрузка"
+(положили JSON в SQLite). Разделение нужно, чтобы загрузку можно было
+повторять сколько угодно раз, не дёргая Firebase.
+
+10.1. Получи сервисный ключ:
+      Firebase Console -> шестерёнка Project settings -> вкладка
+      Service accounts -> кнопка "Generate new private key".
+      Скачается JSON-файл. Положи его ВНЕ проекта, например
+      в ~/retro-firebase-key.json
+      НИКОГДА не коммить этот файл в git.
+
+10.2. Добавь firebase-admin в зависимости для разработки.
+      В server/package.json ПОСЛЕ блока "dependencies" поставь запятую
+      и добавь новый блок:
+
+  "devDependencies": {
+    "firebase-admin": "^13.0.0"
+  }
+
+      Обнови lock-файл:
+       docker run --rm -v "$PWD/server":/s -w /s node:22-bookworm-slim \
+         npm install --package-lock-only
+
+      В образ firebase-admin не попадёт — там стоит --omit=dev.
+
+10.3. Создай файл server/scripts/migrate-from-firestore.js:
+
+/**
+ * Перенос данных из Firestore в SQLite. Только чтение из Firebase.
+ * Команды: dump (выгрузить в JSON) и import (залить JSON в базу).
+ */
+const fs = require('fs');
+const path = require('path');
+
+const DUMP_FILE = process.env.DUMP_FILE ||
+  path.resolve(__dirname, '../../data/firestore-dump.json');
+const command = process.argv[2];
+
+async function dump() {
+  const admin = require('firebase-admin');
+  const keyPath = process.env.GOOGLE_KEY;
+  if (!keyPath || !fs.existsSync(keyPath)) {
+    console.error('Не найден ключ. Задай GOOGLE_KEY=/путь/к/ключу.json');
+    process.exit(1);
+  }
+  admin.initializeApp({ credential: admin.credential.cert(require(keyPath)) });
+  const fdb = admin.firestore();
+
+  const result = { boards: [], globals: {} };
+
+  const boardsSnap = await fdb.collection('retroBoardsV2').get();
+  for (const boardDoc of boardsSnap.docs) {
+    const board = boardDoc.data();
+    board.id = boardDoc.id;
+    board.cards = [];
+
+    const cardsSnap = await boardDoc.ref.collection('cards').get();
+    for (const cardDoc of cardsSnap.docs) {
+      const card = cardDoc.data();
+      card.id = String(cardDoc.id);
+      card.comments = [];
+
+      const commentsSnap = await cardDoc.ref.collection('comments').get();
+      commentsSnap.forEach(c => {
+        const comment = c.data();
+        comment.id = String(c.id);
+        card.comments.push(comment);
+      });
+
+      board.cards.push(card);
+    }
+    result.boards.push(board);
+    console.log('выгружена доска: ' + board.name + ' (карточек: ' + board.cards.length + ')');
+  }
+
+  for (const key of ['timer', 'bugReport']) {
+    const doc = await fdb.collection('global').doc(key).get();
+    if (doc.exists) result.globals[key] = doc.data();
+  }
+
+  fs.mkdirSync(path.dirname(DUMP_FILE), { recursive: true });
+  fs.writeFileSync(DUMP_FILE, JSON.stringify(result, null, 2));
+  console.log('\nГотово. Файл: ' + DUMP_FILE);
+  console.log('Досок: ' + result.boards.length);
+  process.exit(0);
+}
+
+async function importDump() {
+  const repo = require('../db/repo');
+
+  if (!fs.existsSync(DUMP_FILE)) {
+    console.error('Нет файла ' + DUMP_FILE + '. Сначала выполни dump.');
+    process.exit(1);
+  }
+  const data = JSON.parse(fs.readFileSync(DUMP_FILE, 'utf8'));
+
+  let boards = 0, cards = 0, comments = 0, reactions = 0, skipped = 0;
+
+  for (const board of data.boards) {
+    const cols = Array.isArray(board.cols) ? board.cols : [];
+    const colIds = new Set(cols.map(c => c.id));
+
+    // Повторный запуск: удаляем старую версию доски и заливаем заново.
+    await repo.deleteBoard(board.id);
+    await repo.createBoard({
+      id: board.id,
+      name: board.name || 'Без названия',
+      createdAt: Number(board.createdAt) || Date.now(),
+      cols: cols,
+    });
+    boards++;
+
+    for (const card of board.cards) {
+      if (!colIds.has(card.columnId)) {
+        console.warn('пропущена карточка без колонки: ' + card.id);
+        skipped++;
+        continue;
+      }
+      await repo.createCard(board.id, {
+        id: card.id,
+        columnId: card.columnId,
+        text: card.text || '',
+        color: card.color || null,
+        ownerId: card.ownerId || null,
+        createdAt: Number(card.createdAt) || Date.now(),
+        modifiedAt: Number(card.modifiedAt) || Number(card.createdAt) || Date.now(),
+      });
+      cards++;
+
+      for (const comment of card.comments || []) {
+        await repo.createComment(card.id, {
+          id: comment.id,
+          text: comment.text || '',
+          ownerId: comment.ownerId || null,
+          createdAt: Number(comment.createdAt) || Date.now(),
+          modifiedAt: Number(comment.modifiedAt) || Date.now(),
+        });
+        comments++;
+      }
+
+      const reactionMap = card.reactions || {};
+      for (const emoji of Object.keys(reactionMap)) {
+        const users = (reactionMap[emoji] && reactionMap[emoji].users) || [];
+        for (const userId of users) {
+          await repo.toggleReaction(card.id, emoji, userId, true);
+          reactions++;
+        }
+      }
+    }
+    console.log('загружена доска: ' + board.name);
+  }
+
+  for (const key of Object.keys(data.globals || {})) {
+    const value = data.globals[key];
+    // Время из Firestore приходит объектом со свойством _seconds
+    if (value && value.startTimestamp && value.startTimestamp._seconds) {
+      value.startTimestamp = value.startTimestamp._seconds * 1000;
+    }
+    if (value && value.updatedAt && value.updatedAt._seconds) {
+      value.updatedAt = value.updatedAt._seconds * 1000;
+    }
+    await repo.setGlobal(key, value);
+  }
+
+  console.log('\nИТОГО: досок ' + boards + ', карточек ' + cards +
+    ', комментариев ' + comments + ', реакций ' + reactions +
+    ', пропущено карточек ' + skipped);
+  process.exit(0);
+}
+
+if (command === 'dump') dump();
+else if (command === 'import') importDump();
+else { console.error('Укажи команду: dump или import'); process.exit(1); }
+
+10.4. ВЫГРУЗКА из Firebase. Запускаем во временном контейнере,
+      Node на своей машине не нужен:
+
+       docker run --rm \
+         -v "$PWD":/app \
+         -v "$HOME/retro-firebase-key.json":/key.json:ro \
+         -w /app/server \
+         -e GOOGLE_KEY=/key.json \
+         node:22-bookworm-slim \
+         sh -c "npm install && node scripts/migrate-from-firestore.js dump"
+
+      Результат: файл data/firestore-dump.json
+      Побочный эффект: появится папка server/node_modules (она в .gitignore,
+      потом можно удалить: rm -rf server/node_modules).
+
+10.5. ЗАГРУЗКА в базу. Делается уже в рабочем контейнере:
+
+       docker compose up -d
+       docker compose cp data/firestore-dump.json retroboard:/data/firestore-dump.json
+       docker compose exec -e DUMP_FILE=/data/firestore-dump.json retroboard \
+         node server/scripts/migrate-from-firestore.js import
+       docker compose restart
+
+ПРОВЕРКА:
+  [ ] Файл data/firestore-dump.json создан и не пустой
+  [ ] Итоговые числа импорта совпадают с тем, что видно в Firebase Console
+  [ ] http://localhost:3000 — старые доски на месте, в них карточки
+      и комментарии
+  [ ] Открой 2-3 старые доски и сравни со СТАРЫМ сайтом в соседней вкладке —
+      содержимое одинаковое
+  [ ] "пропущено карточек" = 0 (если нет — посмотри лог: это карточки
+      из удалённых колонок, их и правда не нужно переносить)
+  [ ] СОХРАНИ data/firestore-dump.json в надёжное место вне проекта —
+      это единственная копия истории
+  [ ] СТАРЫЙ САЙТ работает как ни в чём не бывало (мы только читали)
+
+
+================================================================================
+ШАГ 11. СКРИПТ РЕЗЕРВНОГО КОПИРОВАНИЯ (для админов)
+================================================================================
+
+Создай файл server/scripts/backup.js:
+
+// Правильный способ копировать SQLite. Обычный cp во время работы
+// может дать битый файл, потому что часть данных лежит в WAL.
+const fs = require('fs');
+const path = require('path');
+const { db } = require('../db/connection');
+const config = require('../config');
+
+const KEEP = 30; // сколько копий хранить
+
+const dir = path.join(path.dirname(config.dbPath), 'backups');
+fs.mkdirSync(dir, { recursive: true });
+
+const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+const target = path.join(dir, 'retro-' + stamp + '.db');
+
+db.backup(target)
+  .then(() => {
+    console.log('Копия создана: ' + target);
+    const files = fs.readdirSync(dir).filter(f => f.endsWith('.db')).sort();
+    while (files.length > KEEP) {
+      const old = files.shift();
+      fs.unlinkSync(path.join(dir, old));
+      console.log('Удалена старая копия: ' + old);
+    }
+    process.exit(0);
+  })
+  .catch(err => {
+    console.error('Копия НЕ создана:', err.message);
+    process.exit(1);
+  });
+
+ПРОВЕРКА:
+  [ ] docker compose up -d --build
+  [ ] docker compose exec retroboard node server/scripts/backup.js
+      печатает "Копия создана: /data/backups/retro-...db"
+  [ ] docker compose exec retroboard ls -la /data/backups — файл на месте
+
+
+================================================================================
+ШАГ 12. ФИНАЛЬНАЯ ПРОВЕРКА "ЧИСТЫЙ КЛОН"
+================================================================================
+
+Главная проверка перед передачей админам: запустится ли проект у человека,
+у которого нет ничего, кроме Docker и репозитория.
+
+12.1. Закоммить всё:
+       git add -A
+       git commit -m "Свой бэкенд в Docker вместо Firebase"
+       git push -u origin docker-backend
+
+12.2. Склонируй в другое место и запусти с нуля:
+       cd /tmp
+       git clone <адрес-репозитория> retro-check
+       cd retro-check
+       git checkout docker-backend
+       echo "ADMIN_TOKEN=проверочный-токен" > .env
+       docker compose up -d --build
+
+ПРОВЕРКА:
+  [ ] Сборка прошла без ошибок
+  [ ] http://localhost:3000 открывается (база пустая — это нормально)
+  [ ] Создаётся доска, карточка, комментарий
+  [ ] docker compose restart — данные на месте
+  [ ] Без токена доску удалить нельзя; после
+        localStorage.setItem('rb.adminToken', 'проверочный-токен')
+      в консоли браузера — можно
+  [ ] Убери за собой: docker compose down -v && cd .. && rm -rf retro-check
+
+Если всё сошлось — админы тоже запустят.
+
+
+================================================================================
+ШАГ 13. ПЕРЕДАЧА АДМИНАМ
+================================================================================
+
+13.1. Влей ветку в main:
+       git checkout main
+       git merge docker-backend
+       git tag v2.0-docker
+       git push origin main --tags
+
+13.2. Проверь, что файл RUNBOOK.md в корне репозитория актуален.
+      Допиши в него:
+      - адрес образа в реестре компании (когда он появится),
+      - фактический адрес сайта (когда админы его выдадут).
+
+13.3. Собери образ и положи в реестр компании:
+       docker build -t <реестр>/retroboard:1.0.0 .
+       docker push <реестр>/retroboard:1.0.0
+
+      Всегда ставь номер версии (1.0.0, 1.0.1), а не только latest —
+      иначе непонятно, что именно сейчас запущено.
+
+      Если реестра нет, образ можно передать файлом:
+       docker save retroboard:latest | gzip > retroboard-1.0.0.tar.gz
+      Админы загрузят его так:
+       docker load < retroboard-1.0.0.tar.gz
+
+13.4. Передай админам:
+      - файл RUNBOOK.md (там всё: как запускать, требования, вопросы),
+      - адрес образа или файл образа,
+      - значение ADMIN_TOKEN — через корпоративное хранилище секретов,
+        не в переписке и не в письме,
+      - файл базы с перенесёнными данными, если переносили (ШАГ 10):
+          docker compose exec retroboard node server/scripts/backup.js
+          docker compose exec retroboard ls /data/backups
+          docker compose cp retroboard:/data/backups/<имя>.db ./retro-start.db
+
+13.5. Вопросы к админам — полный список в RUNBOOK.md, раздел
+      "Вопросы к админам". Получи ответы ДО запуска.
+
+ПРОВЕРКА ПОСЛЕ ЗАПУСКА У АДМИНОВ:
+  [ ] Сайт открывается по выданному адресу
+  [ ] Двое коллег одновременно видят изменения друг друга
+  [ ] /healthz отвечает
+  [ ] Перезапуск контейнера не теряет данные
+  [ ] Экспорт в PDF работает (значит внешние библиотеки не нужны)
+  [ ] Удаление доски требует токена
+
+
+================================================================================
+ШАГ 14. ЧТО ДЕЛАТЬ СО СТАРЫМ ПРОЕКТОМ ПОТОМ
+================================================================================
+
+Пока новый работает — старый просто стоит рядом и есть не просит.
+
+СРАЗУ ПОСЛЕ ЗАПУСКА:
+  - Ничего не удаляем.
+  - Ветку firebase-legacy не трогаем.
+  - Firebase-проект не трогаем.
+  - Скажи команде: основной адрес теперь новый, старый — запасной.
+
+ЧЕРЕЗ МЕСЯЦ СПОКОЙНОЙ РАБОТЫ:
+  1) Убедись, что все перешли на новый адрес.
+  2) Убедись, что копии новой базы делаются и хотя бы одна проверена
+     восстановлением.
+  3) Сохрани data/firestore-dump.json и последнюю копию базы во внешнее
+     надёжное место.
+  4) Только теперь можно:
+     - выключить GitHub Pages (Settings -> Pages -> Source -> None),
+     - ещё через месяц удалить проект в Firebase.
+  Ветку firebase-legacy и метку firebase-final можно оставить в git
+  навсегда — они ничего не весят.
+
+ЕСЛИ НОВЫЙ НЕ ПРИЖИЛСЯ:
+  Возврат занимает минуту: включаешь GitHub Pages обратно на ветку
+  firebase-legacy — старый сайт снова работает со всеми своими данными,
+  потому что Firebase всё это время был нетронут.
+
+
+================================================================================
+ЧАСТЬ 4. ТИПИЧНЫЕ ОШИБКИ И ЧТО ДЕЛАТЬ
+================================================================================
+
+"docker: command not found"
+    Не установлен или не запущен Docker Desktop. Запусти приложение Docker
+    и дождись, пока значок кита перестанет мигать.
+
+"failed to solve: ... package-lock.json: not found"
+    Не создан lock-файл. Выполни команду из шага 2.2 и закоммить результат.
+
+"npm ci ... lock file does not satisfy package.json"
+    Менял server/package.json и не обновил lock-файл. Повтори шаг 2.2.
+
+Сборка падает на better-sqlite3
+    Обычно не хватает памяти Docker Desktop:
+    Settings -> Resources -> Memory, поставь не меньше 4 ГБ.
+
+"port is already allocated" / "bind: address already in use"
+    Порт 3000 занят другой программой. Либо освободи его, либо поменяй
+    в docker-compose.yml левую часть: "3001:3000" и заходи на localhost:3001.
+
+Сайт открывается, но значок "Нет связи"
+    1) docker compose logs — есть ошибки?
+    2) Открываешь именно http://localhost:3000, а не файл index.html
+       двойным кликом? Открытие файла напрямую (адрес file://...)
+       работать не будет — только через сервер.
+
+"io is not defined" в консоли браузера
+    Не подключён socket.io. Проверь в index.html строку
+    <script src="/socket.io/socket.io.js"></script>
+
+Изменения не появляются во втором окне
+    1) Оба окна на ОДНОЙ доске? Комнаты разделены по доскам.
+    2) F12 -> Console: есть ошибки?
+    3) F12 -> Network -> фильтр WS: должно быть соединение со статусом 101.
+
+Реакции ставятся, но счётчик "прыгает"
+    Проверь, что удалена функция cleanEmptyReactions (шаг 8.5в)
+    и что fbUpdateCommentCount осталась пустой заглушкой.
+
+"SQLITE_CONSTRAINT: FOREIGN KEY constraint failed"
+    Пытаемся создать карточку в колонке, которой нет. Обычно это следствие
+    ручных правок базы. Перезагрузи страницу.
+
+"EACCES: permission denied, open '/data/retro.db'"
+    Тому не хватает прав. Если данных ещё нет:
+       docker compose down
+       docker volume rm retroboard_retro-data
+       docker compose up -d
+
+Данные пропали после docker compose down -v
+    Флаг -v удаляет том вместе с базой. Восстанавливай из копии.
+    Без -v данные не пропадают.
+
+Ускорить проверку правок (не обязательно)
+    Чтобы не пересобирать образ после каждой правки в js/, создай файл
+    docker-compose.override.yml (Docker подхватывает его автоматически):
+
+      services:
+        retroboard:
+          volumes:
+            - ./index.html:/app/index.html:ro
+            - ./css:/app/css:ro
+            - ./js:/app/js:ro
+
+    Тогда правки в js/ и css/ видны после обычного F5, без пересборки.
+    ВАЖНО: перед сборкой образа для админов удали или переименуй этот
+    файл — в итоговом образе таких подмен быть не должно.
+    (Он уже добавлен в .dockerignore, но лучше проверить.)
+
+
+================================================================================
+ЧАСТЬ 5. ИТОГОВЫЙ ЧЕК-ЛИСТ
+================================================================================
+
+  [ ] ШАГ 0   Старый сайт защищён: ветка firebase-legacy, Pages переключён,
+              сайт проверен и работает
+  [ ] ШАГ 1   Docker установлен, ветка docker-backend, .gitignore
+  [ ] ШАГ 2   Файлы сервера, package-lock.json создан и закоммичен
+  [ ] ШАГ 3   Dockerfile, compose, .env; контейнер запускается, утечек нет
+  [ ] ШАГ 4   Схема базы, 6 таблиц созданы
+  [ ] ШАГ 5   repo.js, smoke-проверка прошла, smoke.js удалён
+  [ ] ШАГ 6   Контракт событий прочитан
+  [ ] ШАГ 7   Обработчики сокетов написаны
+  [ ] ШАГ 8   Фронтенд переключён, большой чек-лист пройден
+  [ ] ШАГ 9   Библиотеки для PDF лежат локально, внешних запросов нет
+  [ ] ШАГ 10  Данные из Firebase перенесены и сверены (если нужно)
+  [ ] ШАГ 11  Скрипт бэкапа работает
+  [ ] ШАГ 12  Проверка "чистого клона" прошла
+  [ ] ШАГ 13  Образ собран, RUNBOOK.md актуален, всё передано админам
+  [ ] ШАГ 14  План по старому проекту понятен, ничего не удалено раньше срока
+
+================================================================================
+КОНЕЦ ПЛАНА
+================================================================================

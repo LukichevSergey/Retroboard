@@ -33,43 +33,27 @@ function saveCommentsCache(cardId) {
   state.boardCommentsCache[state.activeBoardId][cardId] = comments.map(c => ({ ...c }));
 }
 
-/**
- * Загружает комментарии карточки из Firebase и подписывается на real-time.
- * @param {number} cardId — ID карточки
- */
+/** Загружает комментарии карточки с сервера. */
 async function loadComments(cardId) {
   const board = curBoard();
-  if (!board || !firebaseOk) return;
-
-  if (state.commentsUnsubs[cardId]) {
-    state.commentsUnsubs[cardId]();
-  }
+  if (!board || !serverOk) return;
 
   const alreadyCached = state.comments[cardId] && state.comments[cardId].length > 0;
+  if (alreadyCached) return;
 
-  if (!alreadyCached) {
-    state._loadingComments.add(cardId);
-    renderBoard();
+  state._loadingComments.add(cardId);
+  renderBoard();
 
-    try {
-      const snapshot = await commentsCol(board.id, cardId).get();
-      const comments = [];
-      snapshot.forEach(doc => comments.push(doc.data()));
-      state.comments[cardId] = comments;
-    } catch (error) {
-      console.error('Error loading comments:', error);
-      state.comments[cardId] = [];
-    }
-
-    state._loadingComments.delete(cardId);
-    saveCommentsCache(cardId);
+  try {
+    state.comments[cardId] = await apiListComments(cardId);
+  } catch (error) {
+    console.error('Не удалось загрузить комментарии:', error);
+    state.comments[cardId] = [];
   }
 
-  state.commentsUnsubs[cardId] = subscribeComments(
-    board.id, cardId,
-    makeCommentsHandler(cardId),
-    error => console.error('Comments subscription error:', error)
-  );
+  state._loadingComments.delete(cardId);
+  saveCommentsCache(cardId);
+  renderBoard();
 }
 
 /**

@@ -1,0 +1,23 @@
+services:
+  retroboard:
+    build: .
+    image: retroboard:latest
+    container_name: retroboard
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      DB_PATH: "/data/retro.db"
+      # Пароль на удаление досок. Задаётся в файле .env рядом.
+      ADMIN_TOKEN: "${ADMIN_TOKEN:?нужно задать ADMIN_TOKEN в файле .env}"
+    volumes:
+      - retro-data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  retro-data:

@@ -1,18 +1,4 @@
 /**
- * Конфигурация Firebase для подключения к бэкенду.
- * Содержит ключи API, ID проекта, authDomain и прочие параметры,
- * необходимые для инициализации Firebase SDK и работы с Firestore.
- */
-const FIREBASE_CONFIG = {
-  apiKey: "AIzaSyArRKIb9uRRCHKKmUSI3XDMAkbqBXrSOxs",
-  authDomain: "retroboard-b2f7c.firebaseapp.com",
-  projectId: "retroboard-b2f7c",
-  storageBucket: "retroboard-b2f7c.firebasestorage.app",
-  messagingSenderId: "445885996354",
-  appId: "1:445885996354:web:49918467ee620d7c5b3cdb",
-};
-
-/**
  * Массив цветовых схем для заголовков колонок.
  * Каждая схема содержит:
  *   id      — уникальный числовой идентификатор схемы (индекс в массиве),

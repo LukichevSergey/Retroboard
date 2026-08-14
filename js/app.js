@@ -22,165 +22,109 @@ function scheduleRenderBoard() {
   });
 }
 
-/**
- * Обрабатывает снапшот документа активной доски из Firebase.
- * Обновляет данные текущей доски и перерисовывает интерфейс.
- * @param {DocumentSnapshot} snapshot — снапшот документа доски
- */
-function handleActiveBoardSnapshot(snapshot) {
-  if (!snapshot.exists) {
-    if (state.activeBoardId) {
-      delete state.boards[state.activeBoardId];
-      state.activeBoardId = null;
-      showEmpty();
-      renderSidebar();
-    }
-    return;
-  }
-
-  const boardId = snapshot.id;
-  const boardData = snapshot.data();
-  state.boards[boardId] = boardData;
-  if (state.activeBoardId === boardId) renderBoard();
+/** Сервер сообщил, что доска создана или изменена. */
+function handleBoardChanged(board) {
+  if (!board || !board.id) return;
+  state.boards[board.id] = board;
+  if (state.activeBoardId === board.id) renderBoard();
   renderSidebar();
 }
 
-async function loadBoards(all = false) {
-  if (!firebaseOk) return;
+/** Сервер сообщил, что доска удалена. */
+function handleBoardDeleted(boardId) {
+  delete state.boards[boardId];
+  delete state.boardCardsCache[boardId];
+  if (state.activeBoardId === boardId) {
+    state.activeBoardId = null;
+    state.cards = {};
+    state.comments = {};
+    showEmpty();
+  }
+  renderSidebar();
+}
+
+async function loadBoards(all) {
+  if (!serverOk) return;
   state.boardsLoading = true;
   renderSidebar();
-  const query = all ? boardsCol().orderBy('createdAt', 'desc') : boardsCol().orderBy('createdAt', 'desc').limit(5);
   try {
-    const snapshot = await query.get();
+    const list = await apiListBoards(all);
     state.boards = {};
-    snapshot.forEach(doc => {
-      state.boards[doc.id] = doc.data();
-    });
-    state.boardsLoadedAll = all || snapshot.size < 5;
-    state.boardsLoading = false;
-    renderSidebar();
+    list.forEach(board => { state.boards[board.id] = board; });
+    state.boardsLoadedAll = !!all || list.length < 5;
   } catch (error) {
-    console.error('Error loading boards:', error);
-    state.boardsLoading = false;
-    renderSidebar();
+    console.error('Не удалось загрузить доски:', error);
   }
+  state.boardsLoading = false;
+  renderSidebar();
 }
 
 function loadAllBoards() {
-  if (!firebaseOk || state.boardsLoading) return;
+  if (!serverOk || state.boardsLoading) return;
   loadBoards(true);
 }
 
-function cleanEmptyReactions(card) {
-  if (!card || !card.reactions) return;
-  for (const [emoji, r] of Object.entries(card.reactions)) {
-    if (!r.users || r.users.length === 0) delete card.reactions[emoji];
-  }
-}
-
 /**
- * Обрабатывает снапшот изменений карточек активной доски.
- * Обновляет state.cards при добавлении/изменении/удалении карточек.
- * @param {QuerySnapshot} snapshot — снапшот изменений из Firebase
+ * Сервер прислал список изменений карточек.
+ * changes: [{type:'added'|'modified', card} | {type:'removed', cardId}]
  */
-function handleCardsSnapshot(snapshot) {
-  snapshot.docChanges().forEach(change => {
+function handleCardsChanged(changes) {
+  changes.forEach(change => {
     if (change.type === 'added' || change.type === 'modified') {
-      const data = change.doc.data();
-      data.id = String(change.doc.id);
-      cleanEmptyReactions(data);
-      state.cards[change.doc.id] = data;
-    }
-    if (change.type === 'removed') {
-      delete state.cards[change.doc.id];
+      state.cards[change.card.id] = change.card;
+    } else if (change.type === 'removed') {
+      delete state.cards[change.cardId];
     }
   });
+
   if (state.activeBoardId) {
     const board = state.boards[state.activeBoardId];
     if (board && board.cols) {
       const colIds = new Set(board.cols.map(c => c.id));
       const filtered = {};
-      for (const [id, card] of Object.entries(state.cards)) {
-        if (colIds.has(card.columnId)) filtered[id] = card;
-      }
+      Object.keys(state.cards).forEach(id => {
+        if (colIds.has(state.cards[id].columnId)) filtered[id] = state.cards[id];
+      });
       state.boardCardsCache[state.activeBoardId] = filtered;
     } else {
-      state.boardCardsCache[state.activeBoardId] = { ...state.cards };
+      state.boardCardsCache[state.activeBoardId] = Object.assign({}, state.cards);
     }
   }
   scheduleRenderBoard();
 }
 
-/**
- * Обрабатывает снапшот изменений комментариев карточки.
- * Обновляет state.comments[cardId] при добавлении/изменении/удалении.
- * @param {string} cardId — ID карточки
- * @returns {Function} — callback для onSnapshot
- */
-function makeCommentsHandler(cardId) {
-  return function(snapshot) {
-    const comments = [];
-    snapshot.forEach(doc => comments.push(doc.data()));
-    state.comments[cardId] = comments;
-    saveCommentsCache(cardId);
-    scheduleRenderBoard();
-  };
+/** Сервер прислал новый список комментариев карточки. */
+function handleCommentsChanged(cardId, comments) {
+  state.comments[cardId] = comments;
+  saveCommentsCache(cardId);
+  scheduleRenderBoard();
 }
 
-/**
- * Загружает карточки доски из Firebase и подписывается на real-time обновления.
- * Отменяет предыдущую подписку (если была). Для оффлайн-режима — данные уже в state.
- * @param {string} boardId — ID доски
- */
+/** Открывает доску: входит в её "комнату" на сервере и забирает карточки. */
 async function loadBoardCards(boardId) {
-  if (state.cardsUnsub) {
-    state.cardsUnsub();
-    state.cardsUnsub = null;
-  }
-  Object.values(state.commentsUnsubs).forEach(unsub => unsub());
   state.comments = {};
-  state.commentsUnsubs = {};
-
-  const cached = state.boardCardsCache[boardId];
-
-  if (cached) {
-    state.cards = { ...cached };
-    state.comments = { ...(state.boardCommentsCache[boardId] || {}) };
-    state.cardsUnsub = subscribeCards(boardId, handleCardsSnapshot, error => {
-      console.error('Cards subscription error:', error);
-    });
-    renderBoard();
-    return;
-  }
 
   const inner = document.getElementById('boardInner');
   if (inner) inner.classList.add('board-loading');
 
-  if (!firebaseOk) {
-    state.cards = {};
+  if (!serverOk) {
+    // Нет связи — показываем то, что осталось в памяти.
+    state.cards = Object.assign({}, state.boardCardsCache[boardId] || {});
     if (inner) inner.classList.remove('board-loading');
     renderBoard();
     return;
   }
 
   try {
-    const snapshot = await cardsCol(boardId).get();
+    const result = await joinBoard(boardId);
+    if (result.board) state.boards[boardId] = result.board;
     state.cards = {};
-    snapshot.forEach(doc => {
-      const data = doc.data();
-      data.id = String(doc.id);
-      cleanEmptyReactions(data);
-      state.cards[doc.id] = data;
-    });
-    state.boardCardsCache[boardId] = { ...state.cards };
+    result.cards.forEach(card => { state.cards[card.id] = card; });
+    state.boardCardsCache[boardId] = Object.assign({}, state.cards);
   } catch (error) {
-    console.error('Error loading cards:', error);
-    state.cards = {};
+    console.error('Не удалось открыть доску:', error);
+    state.cards = Object.assign({}, state.boardCardsCache[boardId] || {});
   }
-
-  state.cardsUnsub = subscribeCards(boardId, handleCardsSnapshot, error => {
-    console.error('Cards subscription error:', error);
-  });
 
   if (inner) inner.classList.remove('board-loading');
   renderBoard();
@@ -207,11 +151,12 @@ async function boot() {
     const b = document.getElementById('adminBadge');
     if (b) b.style.display = '';
   }
-  initFirebase();
+  initApi();
   lsLoadUserReactions();
-  if (firebaseOk) {
+  // Соединение устанавливается не мгновенно — подождём, но не вечно.
+  await waitForConnect(3000);
+  if (serverOk) {
     await loadBoards(false);
-    if (typeof subscribeBugReport === 'function') subscribeBugReport();
   } else {
     lsLoad();
     if (typeof loadBugReportLocal === 'function') loadBugReportLocal();

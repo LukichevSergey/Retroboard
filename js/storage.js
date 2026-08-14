@@ -4,11 +4,11 @@
  * Данные сохраняются под ключом 'rb_v5' в формате JSON.
  * Карточки хранятся отдельно в state.cards для совместимости с новой структурой.
  *
- * Примечание: если Firebase подключён (firebaseOk === true),
+ * Примечание: если Firebase подключён (serverOk === true),
  * сохранение в localStorage пропускается — приоритет у Firebase.
  */
 function lsSave() {
-  if (firebaseOk) return;
+  if (serverOk) return;
   try {
     localStorage.setItem('rb_v5', JSON.stringify({
       boards: state.boards,

@@ -116,16 +116,12 @@ async function doCreateBoard(name, sourceBoardId = null) {
       const lastCol = source.cols[source.cols.length - 1];
 
       let sourceCards = Object.values(state.cards).filter(c => c.columnId === lastCol.id);
-      if (sourceCards.length === 0 && firebaseOk) {
+      if (sourceCards.length === 0 && serverOk) {
         try {
-          const snap = await cardsCol(sourceBoardId).get();
-          sourceCards = [];
-          snap.forEach(doc => {
-            const data = doc.data();
-            if (data.columnId === lastCol.id) sourceCards.push(data);
-          });
+          const all = await apiListCards(sourceBoardId);
+          sourceCards = all.filter(c => c.columnId === lastCol.id);
         } catch (e) {
-          console.error('Error loading source board cards:', e);
+          console.error('Не удалось загрузить карточки доски-источника:', e);
         }
       }
 
@@ -228,17 +224,6 @@ async function doDelBoard() {
   const boardId = state._pendingDelBoard;
   const board = state.boards[boardId];
   const boardColIds = board ? new Set(board.cols.map(c => c.id)) : new Set();
-
-  if (firebaseOk) {
-    try {
-      const cardsSnapshot = await cardsCol(boardId).get();
-      const batch = db.batch();
-      cardsSnapshot.forEach(doc => batch.delete(doc.ref));
-      await batch.commit();
-    } catch (e) {
-      console.error('Error deleting cards subcollection:', e);
-    }
-  }
 
   await fbDel(boardId);
 

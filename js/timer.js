@@ -12,7 +12,7 @@ function computeRemainingSeconds(data) {
   if (!data || !data.running) return data?.durationSec || 300;
   if (!data.startTimestamp) return data.durationSec;
   const now = Date.now();
-  const startTime = data.startTimestamp.toMillis ? data.startTimestamp.toMillis() : data.startTimestamp;
+  const startTime = data.startTimestamp;
   const elapsed = (now - startTime) / 1000;
   const remaining = data.durationSec - elapsed;
   return remaining > 0 ? remaining : 0;
@@ -45,94 +45,70 @@ function updateGlobalTimerUI(seconds) {
 }
 
 /**
- * Подписывается на обновления документа таймера в Firebase Firestore.
- * При каждом изменении документа:
- *   1) Если таймер не запущен — останавливает локальный интервал,
- *      сбрасывает UI.
- *   2) Если таймер запущен и время ещё есть — запускает локальный
- *      интервал (setInterval 1 сек), который обновляет UI каждую секунду.
- *   3) Если время вышло — автоматически останавливает таймер через stopGlobalTimer().
- * Подписка работает в реальном времени: все клиенты видят одинаковое время.
+ * Сервер прислал состояние таймера. Логика та же, что была раньше:
+ * тикаем локально, а точку отсчёта берём с сервера.
  */
-function subscribeGlobalTimer() {
-  if (!firebaseOk) return;
-  if (state.globalTimerUnsub) state.globalTimerUnsub();
-  state.globalTimerUnsub = timerDocRef().onSnapshot(doc => {
-    const data = doc.exists ? doc.data() : null;
-    if (!data || !data.running) {
-      if (state.timerInterval) {
-        clearInterval(state.timerInterval);
-        state.timerInterval = null;
-      }
-      state.timerRunning = false;
-      state.localTimerSeconds = data?.durationSec ?? 300;
-      updateGlobalTimerUI(state.localTimerSeconds);
-      return;
+function handleTimerState(data) {
+  if (!data || !data.running) {
+    if (state.timerInterval) {
+      clearInterval(state.timerInterval);
+      state.timerInterval = null;
     }
-    const remaining = computeRemainingSeconds(data);
-    state.localTimerSeconds = remaining;
+    state.timerRunning = false;
+    state.localTimerSeconds = (data && data.durationSec) || 300;
     updateGlobalTimerUI(state.localTimerSeconds);
-    if (remaining <= 0) {
-      if (state.timerRunning) stopGlobalTimer();
-      return;
-    }
-    if (!state.timerRunning) {
-      if (state.timerInterval) clearInterval(state.timerInterval);
-      state.timerRunning = true;
-      state.timerInterval = setInterval(() => {
-        if (!state.timerRunning) return;
-        if (state.localTimerSeconds > 0) {
-          state.localTimerSeconds = Math.max(0, state.localTimerSeconds - 1);
-          updateGlobalTimerUI(state.localTimerSeconds);
-          if (state.localTimerSeconds <= 0) {
-            stopGlobalTimer();
-          }
-        }
-      }, 1000);
-    }
-  }, error => {
-    console.error('Ошибка подписки таймера:', error);
-  });
-}
-
-/**
- * Запускает глобальный таймер на заданное количество секунд.
- * Записывает в Firestore документ с running: true, durationSec и серверным временем старта.
- * Все подключённые клиенты увидят запуск таймера через подписку.
- * @param {number} durationSec — длительность таймера в секундах
- */
-async function startGlobalTimer(durationSec) {
-  if (!firebaseOk) {
-    showToast('Нет соединения с Firebase, таймер не синхронизирован');
     return;
   }
-  await timerDocRef().set({
-    running: true,
-    durationSec,
-    startTimestamp: firebase.firestore.FieldValue.serverTimestamp(),
-    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-  });
-  showToast(`Таймер запущен на ${Math.floor(durationSec / 60)} мин`);
+
+  const remaining = computeRemainingSeconds(data);
+  state.localTimerSeconds = remaining;
+  updateGlobalTimerUI(state.localTimerSeconds);
+
+  if (remaining <= 0) {
+    if (state.timerRunning) stopGlobalTimer();
+    return;
+  }
+
+  if (!state.timerRunning) {
+    if (state.timerInterval) clearInterval(state.timerInterval);
+    state.timerRunning = true;
+    state.timerInterval = setInterval(() => {
+      if (!state.timerRunning) return;
+      if (state.localTimerSeconds > 0) {
+        state.localTimerSeconds = Math.max(0, state.localTimerSeconds - 1);
+        updateGlobalTimerUI(state.localTimerSeconds);
+        if (state.localTimerSeconds <= 0) stopGlobalTimer();
+      }
+    }, 1000);
+  }
 }
 
-/**
- * Останавливает глобальный таймер.
- * Записывает в Firestore running: false (с merge: true, чтобы не стирать durationSec).
- * Останавливает локальный интервал и сбрасывает флаг timerRunning.
- * Показывает уведомление «Таймер остановлен».
- */
+async function startGlobalTimer(durationSec) {
+  if (!serverOk) {
+    showToast('Нет связи с сервером, таймер не запущен');
+    return;
+  }
+  try {
+    await apiStartTimer(durationSec);
+    showToast('Таймер запущен на ' + Math.floor(durationSec / 60) + ' мин');
+  } catch (e) {
+    showToast('Не удалось запустить таймер');
+  }
+}
+
 async function stopGlobalTimer() {
-  if (!firebaseOk) return;
-  await timerDocRef().set({
-    running: false,
-    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-  }, { merge: true });
   if (state.timerInterval) {
     clearInterval(state.timerInterval);
     state.timerInterval = null;
   }
   state.timerRunning = false;
-  showToast('Таймер остановлен');
+  if (!serverOk) return;
+  try {
+    await apiStopTimer();
+    showToast('Таймер остановлен');
+  } catch (e) {
+    showToast('Не удалось остановить таймер');
+  }
 }
 
 /**
@@ -166,16 +142,10 @@ function handleTimerAction() {
   closeOverlay('timerOverlay');
 }
 
-/**
- * Инициализирует глобальный таймер при старте приложения.
- * Если Firebase доступен — подписывается на обновления таймера.
- * Если Firebase недоступен — устанавливает дефолтные 300 секунд (5 минут)
- * и обновляет UI.
- */
 function initGlobalTimer() {
-  if (firebaseOk) {
-    subscribeGlobalTimer();
-  } else {
+  // Состояние таймера сервер присылает сам сразу после подключения.
+  // Здесь только показываем значение по умолчанию, пока оно не пришло.
+  if (!serverOk) {
     state.localTimerSeconds = 300;
     state.timerRunning = false;
     updateGlobalTimerUI(state.localTimerSeconds);
